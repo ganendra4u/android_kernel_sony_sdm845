@@ -503,6 +503,9 @@ print_task(struct seq_file *m, struct rq *rq, struct task_struct *p)
 		SPLIT_NS(p->se.sum_exec_runtime),
 		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.sum_sleep_runtime)));
 
+#ifdef CONFIG_SCHED_BORE
+	SEQ_printf(m, " %5u", READ_ONCE(p->se.burst_penalty) >> 8);
+#endif
 #ifdef CONFIG_NUMA_BALANCING
 	SEQ_printf(m, " %d %d", task_node(p), task_numa_group_id(p));
 #endif
@@ -517,12 +520,16 @@ static void print_rq(struct seq_file *m, struct rq *rq, int rq_cpu)
 {
 	struct task_struct *g, *p;
 
-	SEQ_printf(m,
-	"\nrunnable tasks:\n"
-	"            task   PID         tree-key  switches  prio"
-	"     wait-time             sum-exec        sum-sleep\n"
-	"------------------------------------------------------"
-	"----------------------------------------------------\n");
+	SEQ_printf(m, "\nrunnable tasks:\n");
+	SEQ_printf(m, "%12s%s", "", "task   PID         tree-key  switches");
+	SEQ_printf(m, "  prio");
+	SEQ_printf(m, "     wait-time             sum-exec        sum-sleep");
+#ifdef CONFIG_SCHED_BORE
+	SEQ_printf(m, "  bore");
+#endif
+	SEQ_printf(m, "\n");
+	SEQ_printf(m, "------------------------------------------------------");
+	SEQ_printf(m, "----------------------------------------------------\n");
 
 	rcu_read_lock();
 	for_each_process_thread(g, p) {

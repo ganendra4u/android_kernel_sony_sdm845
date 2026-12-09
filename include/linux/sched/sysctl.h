@@ -25,6 +25,16 @@ extern unsigned int sysctl_sched_cstate_aware;
 extern unsigned int sysctl_sched_capacity_margin;
 extern unsigned int sysctl_sched_capacity_margin_down;
 
+#ifdef CONFIG_SCHED_BORE
+extern int sched_bore;
+extern int sched_burst_cache_lifetime;
+extern int sched_burst_penalty_offset;
+extern int sched_burst_penalty_scale;
+extern int sched_burst_smoothness_up;
+extern int sched_burst_smoothness_down;
+extern int sched_burst_fork_atavistic;
+#endif
+
 #ifdef CONFIG_SCHED_WALT
 extern unsigned int sysctl_sched_init_task_load_pct;
 extern unsigned int sysctl_sched_cpu_high_irqload;

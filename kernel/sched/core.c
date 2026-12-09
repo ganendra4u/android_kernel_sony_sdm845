@@ -2324,6 +2324,157 @@ void __dl_clear_params(struct task_struct *p)
 	dl_se->dl_yielded = 0;
 }
 
+#ifdef CONFIG_SCHED_BORE
+/* Nest inside tasklist_lock; never acquire an rq lock while holding this. */
+static DEFINE_SPINLOCK(bore_cache_lock);
+
+static void sched_fork_bore(struct task_struct *p)
+{
+	p->child_burst_cache = 0;
+	p->child_burst_count_cache = 0;
+	p->child_burst_last_cached = 0;
+	p->group_burst_cache = 0;
+	p->group_burst_last_cached = 0;
+	p->se.burst_time = 0;
+	p->se.curr_burst_penalty = 0;
+	p->se.burst_penalty = p->se.prev_burst_penalty;
+}
+
+static u32 count_child_tasks(struct task_struct *p)
+{
+	struct task_struct *child;
+	u32 count = 0;
+
+	list_for_each_entry(child, &p->children, sibling)
+		count++;
+
+	return count;
+}
+
+static bool burst_cache_expired(u64 last_cached, u64 now)
+{
+	return !last_cached ||
+		now - last_cached >= READ_ONCE(sched_burst_cache_lifetime);
+}
+
+static void update_child_burst_cache(struct task_struct *p, u32 count,
+				     u64 sum, u64 now)
+{
+	u16 avg = count ? div_u64(sum, count) : 0;
+
+	p->child_burst_cache = max(avg, READ_ONCE(p->se.burst_penalty));
+	p->child_burst_count_cache = count;
+	p->child_burst_last_cached = now;
+}
+
+static void update_child_burst_direct(struct task_struct *p, u64 now)
+{
+	struct task_struct *child;
+	u32 count = 0;
+	u64 sum = 0;
+
+	list_for_each_entry(child, &p->children, sibling) {
+		count++;
+		sum += READ_ONCE(child->se.burst_penalty);
+	}
+
+	update_child_burst_cache(p, count, sum, now);
+}
+
+static void update_child_burst_tree(struct task_struct *p, u64 now,
+				    u32 depth, u32 *total_count, u64 *total_sum)
+{
+	struct task_struct *child, *desc;
+	u32 count = 0, child_count;
+	u64 sum = 0;
+
+	list_for_each_entry(child, &p->children, sibling) {
+		desc = child;
+		while ((child_count = count_child_tasks(desc)) == 1)
+			desc = list_first_entry(&desc->children,
+						struct task_struct, sibling);
+
+		if (!child_count || !depth) {
+			count++;
+			sum += READ_ONCE(desc->se.burst_penalty);
+		} else if (burst_cache_expired(
+				desc->child_burst_last_cached, now)) {
+			update_child_burst_tree(desc, now, depth - 1,
+						&count, &sum);
+		} else {
+			count += desc->child_burst_count_cache;
+			sum += (u64)desc->child_burst_cache *
+				desc->child_burst_count_cache;
+		}
+	}
+
+	update_child_burst_cache(p, count, sum, now);
+	*total_count += count;
+	*total_sum += sum;
+}
+
+static void update_group_burst_cache(struct task_struct *p, u64 now)
+{
+	struct task_struct *member;
+	u32 count = 0;
+	u64 sum = 0;
+	u16 avg;
+
+	for_each_thread(p, member) {
+		count++;
+		sum += READ_ONCE(member->se.burst_penalty);
+	}
+
+	avg = count ? div_u64(sum, count) : 0;
+	p->group_burst_cache = max(avg, READ_ONCE(p->se.burst_penalty));
+	p->group_burst_last_cached = now;
+}
+
+void sched_post_fork(struct task_struct *p)
+{
+	struct task_struct *anc;
+	u32 count = 0;
+	u64 sum = 0, now;
+	u32 atavistic = READ_ONCE(sched_burst_fork_atavistic);
+	u32 depth = atavistic & 3;
+	u16 burst_cache;
+
+	if (!READ_ONCE(sched_bore))
+		return;
+
+	/* The child is visible but cannot run until wake_up_new_task(). */
+	read_lock(&tasklist_lock);
+	spin_lock(&bore_cache_lock);
+	now = ktime_get_ns();
+	if (p->pid == p->tgid || !(atavistic & 4)) {
+		anc = p->real_parent;
+		if (depth) {
+			while (anc->real_parent != anc &&
+			       count_child_tasks(anc) == 1)
+				anc = anc->real_parent;
+			if (burst_cache_expired(
+					anc->child_burst_last_cached, now))
+				update_child_burst_tree(anc, now, depth - 1,
+							&count, &sum);
+		} else if (burst_cache_expired(
+				anc->child_burst_last_cached, now)) {
+			update_child_burst_direct(anc, now);
+		}
+		burst_cache = anc->child_burst_cache;
+	} else {
+		anc = p->group_leader;
+		if (burst_cache_expired(anc->group_burst_last_cached, now))
+			update_group_burst_cache(anc, now);
+		burst_cache = anc->group_burst_cache;
+	}
+	spin_unlock(&bore_cache_lock);
+	read_unlock(&tasklist_lock);
+
+	p->se.prev_burst_penalty = max(p->se.prev_burst_penalty, burst_cache);
+	p->se.burst_penalty = p->se.prev_burst_penalty;
+}
+#endif /* CONFIG_SCHED_BORE */
+
 /*
  * Perform scheduler related setup for a newly forked process p.
  * p is forked by current.
@@ -2340,6 +2491,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.prev_sum_exec_runtime	= 0;
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
+#ifdef CONFIG_SCHED_BORE
+	sched_fork_bore(p);
+#endif
 	p->last_sleep_ts		= 0;
 	p->last_cpu_selected_ts		= 0;
 
@@ -3024,8 +3178,17 @@ context_switch(struct rq *rq, struct task_struct *prev,
 		next->active_mm = oldmm;
 		atomic_inc(&oldmm->mm_count);
 		enter_lazy_tlb(oldmm, next);
-	} else
+	} else {
 		switch_mm_irqs_off(oldmm, mm, next);
+		/*
+		 * lru_gen_switch_mm() dereferences new->lrugen, so this must
+		 * stay inside the mm != NULL branch exactly as it does in
+		 * 5.15 (right after switch_mm_irqs_off()). A kernel thread
+		 * has next->mm == NULL, and the lazy tlb path above keeps
+		 * oldmm active anyway, so there is nothing to account for.
+		 */
+		lru_gen_switch_mm(oldmm, mm);
+	}
 
 	if (!prev->mm) {
 		prev->active_mm = NULL;
@@ -5750,6 +5913,7 @@ void idle_task_exit(void)
 
 	if (mm != &init_mm) {
 		switch_mm(mm, &init_mm, current);
+		lru_gen_switch_mm(mm, &init_mm);
 		finish_arch_post_lock_switch();
 	}
 	mmdrop(mm);
@@ -8242,6 +8406,10 @@ void __init sched_init(void)
 {
 	int i, j;
 	unsigned long alloc_size = 0, ptr;
+
+#ifdef CONFIG_SCHED_BORE
+	pr_info("BORE 3.1.8 CPU Scheduler by Masahito Suzuki (Linux 4.9 port)\n");
+#endif
 
 	for (i = 0; i < WAIT_TABLE_SIZE; i++)
 		init_waitqueue_head(bit_wait_table + i);

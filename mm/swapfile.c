@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
+#include <linux/mm_inline.h>
 #include <linux/vmalloc.h>
 #include <linux/pagemap.h>
 #include <linux/namei.h>
@@ -809,6 +810,40 @@ out:
 	return NULL;
 }
 
+#ifdef CONFIG_LRU_GEN
+/* The swap reference pins the device and slot while a token is stored/read. */
+void swap_lru_gen_eviction(struct page *page, swp_entry_t entry)
+{
+	struct swap_info_struct *si;
+	void *shadow;
+
+	if (!lru_gen_enabled())
+		return;
+
+	shadow = workingset_eviction(swap_address_space(entry), page);
+	si = swap_info_get(entry);
+	if (!si)
+		return;
+	radix_tree_delete(&si->lru_gen_shadows, swp_offset(entry));
+	/* Failure only drops feedback; reclaim must make progress without it. */
+	radix_tree_insert(&si->lru_gen_shadows, swp_offset(entry), shadow);
+	spin_unlock(&si->lock);
+}
+
+void swap_lru_gen_refault(struct page *page, swp_entry_t entry)
+{
+	struct swap_info_struct *si = swap_info_get(entry);
+	void *shadow;
+
+	if (!si)
+		return;
+	shadow = radix_tree_delete(&si->lru_gen_shadows, swp_offset(entry));
+	spin_unlock(&si->lock);
+	if (shadow && lru_gen_enabled())
+		workingset_refault(page, shadow);
+}
+#endif
+
 static unsigned char swap_entry_free(struct swap_info_struct *p,
 				     swp_entry_t entry, unsigned char usage)
 {
@@ -844,6 +879,9 @@ static unsigned char swap_entry_free(struct swap_info_struct *p,
 
 	/* free if no reference */
 	if (!usage) {
+#ifdef CONFIG_LRU_GEN
+		radix_tree_delete(&p->lru_gen_shadows, offset);
+#endif
 		mem_cgroup_uncharge_swap(entry);
 		dec_cluster_info_page(p, p->cluster_info, offset);
 		if (offset < p->lowest_bit)
@@ -2043,6 +2081,7 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	err = 0;
 	atomic_inc(&proc_poll_event);
 	wake_up_interruptible(&proc_poll_wait);
+	lru_gen_change_state(false, false, true);
 
 out_dput:
 	filp_close(victim, NULL);
@@ -2227,6 +2266,9 @@ static struct swap_info_struct *alloc_swap_info(void)
 	plist_node_init(&p->list, 0);
 	plist_node_init(&p->avail_list, 0);
 	p->flags = SWP_USED;
+#ifdef CONFIG_LRU_GEN
+	INIT_RADIX_TREE(&p->lru_gen_shadows, GFP_ATOMIC | __GFP_NOWARN);
+#endif
 	spin_unlock(&swap_lock);
 	spin_lock_init(&p->lock);
 
@@ -2626,6 +2668,7 @@ SYSCALL_DEFINE2(swapon, const char __user *, specialfile, int, swap_flags)
 
 	if (S_ISREG(inode->i_mode))
 		inode->i_flags |= S_SWAPFILE;
+	lru_gen_change_state(true, false, true);
 	error = 0;
 	goto out;
 bad_swap:

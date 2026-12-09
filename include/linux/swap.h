@@ -108,6 +108,9 @@ union swap_header {
  */
 struct reclaim_state {
 	unsigned long reclaimed_slab;
+#ifdef CONFIG_LRU_GEN
+	struct mm_walk_args *mm_walk_args;
+#endif
 };
 
 #ifdef __KERNEL__
@@ -245,12 +248,23 @@ struct swap_info_struct {
 	struct swap_cluster_list discard_clusters; /* discard clusters list */
 	unsigned int write_pending;
 	unsigned int max_writes;
+#ifdef CONFIG_LRU_GEN
+	/* Refault tokens for evicted swapcache pages; protected by lock. */
+	struct radix_tree_root lru_gen_shadows;
+#endif
 };
 
 /* linux/mm/workingset.c */
 void *workingset_eviction(struct address_space *mapping, struct page *page);
 void workingset_refault(struct page *page, void *shadow);
 void workingset_activation(struct page *page);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_SWAP)
+void swap_lru_gen_eviction(struct page *page, swp_entry_t entry);
+void swap_lru_gen_refault(struct page *page, swp_entry_t entry);
+#else
+static inline void swap_lru_gen_eviction(struct page *page, swp_entry_t entry) {}
+static inline void swap_lru_gen_refault(struct page *page, swp_entry_t entry) {}
+#endif
 extern struct list_lru workingset_shadow_nodes;
 
 static inline unsigned int workingset_node_pages(struct radix_tree_node *node)

@@ -788,3 +788,43 @@ config SPECULATIVE_PAGE_FAULT
 	 detected or because underlying PMD or PTE tables are not yet
 	 allocating, it is failing its processing and a classic page fault
 	 is then tried.
+
+config LRU_GEN
+	bool "Multigenerational LRU"
+	depends on MMU && 64BIT
+	help
+	  Track reclaimable pages in generations and use page-table access bits
+	  and refault feedback to protect the working set under memory pressure.
+	  The classic LRU remains available through the runtime enabled switch.
+	  See Documentation/vm/multigen_lru.txt for this Linux 4.9 port.
+
+config LRU_GEN_ENABLED
+	bool "Enable the multigenerational LRU by default"
+	depends on LRU_GEN
+	help
+	  Start with MGLRU enabled. It can be disabled at runtime through
+	  /sys/kernel/mm/lru_gen/enabled.
+
+config LRU_GEN_STATS
+	bool "Keep historical MGLRU statistics"
+	depends on LRU_GEN
+	help
+	  Keep refault and page-table-walk statistics for every generation.
+	  They are available through /sys/kernel/debug/lru_gen_full.
+
+config NR_LRU_GENS
+	int "Maximum number of LRU generations"
+	depends on LRU_GEN
+	range 4 31
+	default 7
+	help
+	  Each page uses order_base_2(N+1) flag bits to record its generation.
+	  Each generation also adds per-node and per-memory-cgroup state.
+
+config TIERS_PER_GEN
+	int "Number of tiers per generation"
+	depends on LRU_GEN
+	range 2 5
+	default 4
+	help
+	  Track repeated accesses through file descriptors using N-2 flag bits.

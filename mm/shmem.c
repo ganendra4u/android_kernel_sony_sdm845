@@ -1689,6 +1689,8 @@ repeat:
 
 		mem_cgroup_commit_charge(page, memcg, true, false);
 
+		swap_lru_gen_refault(page, swap);
+
 		spin_lock_irq(&info->lock);
 		info->swapped--;
 		shmem_recalc_inode(inode);

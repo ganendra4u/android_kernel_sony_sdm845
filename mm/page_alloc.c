@@ -3440,7 +3440,7 @@ static int
 __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 					const struct alloc_context *ac)
 {
-	struct reclaim_state reclaim_state;
+	struct reclaim_state reclaim_state = { 0 };
 	int progress;
 	unsigned long pflags;
 
@@ -5960,6 +5960,10 @@ static void __paginginit free_area_init_core(struct pglist_data *pgdat)
 	pgdat_page_ext_init(pgdat);
 	spin_lock_init(&pgdat->lru_lock);
 	lruvec_init(node_lruvec(pgdat));
+#ifdef CONFIG_MEMCG
+	node_lruvec(pgdat)->pgdat = pgdat;
+#endif
+	lru_gen_init_state(NULL, node_lruvec(pgdat));
 
 	for (j = 0; j < MAX_NR_ZONES; j++) {
 		struct zone *zone = pgdat->node_zones + j;

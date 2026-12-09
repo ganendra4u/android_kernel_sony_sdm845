@@ -1,0 +1,71 @@
+BORE 3.1.8 for Linux 4.9
+=======================
+
+This port is based on Masahito Suzuki's legacy Linux 4.4 BORE 3.1.8 patch:
+https://github.com/firelzrd/bore-scheduler/blob/main/patches/legacy/linux-4.4-bore/0001-linux4.4.y-bore3.1.8.patch
+
+The integration targets this tree's Linux 4.9.227 CFS scheduler, including
+its Qualcomm WALT, SchedTune and fair group scheduling paths.  BORE scales
+CFS virtual runtime according to the CPU time accumulated since an entity
+last slept or yielded.  Longer bursts receive larger penalties.  Forked
+tasks inherit burst history to limit the advantage of repeatedly forking.
+This is the legacy 3.1.8 algorithm, not an EEVDF scheduler replacement.
+
+Configuration
+-------------
+
+CONFIG_SCHED_BORE defaults to y.  Existing configurations need to be refreshed
+with make olddefconfig before building.  Set CONFIG_SCHED_BORE=n to compile
+without the additional task state and scheduler hooks.
+
+With CONFIG_PROC_SYSCTL=y, the following files are available under
+/proc/sys/kernel/.  They can also be accessed as kernel.<name> using sysctl.
+All values are writable by root.
+
+Name                            Default     Range / meaning
+----                            -------     ---------------
+sched_bore                      1           0: disable, 1: enable
+sched_burst_cache_lifetime       60000000    0..2147483647 nanoseconds
+sched_burst_fork_atavistic       2           0..7; see below
+sched_burst_penalty_offset       22          0..64; log2 burst tolerance
+sched_burst_penalty_scale        1366        0..4095; penalty multiplier
+sched_burst_smoothness_up        1           0..3; rising history shift
+sched_burst_smoothness_down      0           0..3; falling history shift
+
+The low two bits of sched_burst_fork_atavistic select direct child history
+(0) or the depth of branching descendant history (1..3).  Single-child
+chains are skipped when traversing the process tree.  Bit 2 (value 4) makes
+new threads inherit their thread group's history instead of parent/child
+history; new processes continue to use the low two bits.
+
+For example, disable or enable the runtime modification with:
+
+    sysctl -w kernel.sched_bore=0
+    sysctl -w kernel.sched_bore=1
+
+The boot log identifies the port as BORE 3.1.8.  With CONFIG_SCHED_DEBUG=y,
+/proc/sched_debug includes a bore column containing the integer burst score
+(0..39).  Real-time and deadline scheduling policies retain their existing
+selection rules.
+
+Port details
+------------
+
+* Scheduler fork declarations use Linux 4.9's include/linux/sched.h.
+* The post-fork hook runs after the child is linked into the task list and
+  before it can be woken for the first time.
+* Tunables use Linux 4.9's signed proc_dointvec_minmax handler.  Negative
+  lifetimes and out-of-range shifts, offsets and multipliers are rejected.
+* Fixed-point logarithms and score extraction use shifts instead of the
+  legacy byte unions, avoiding uninitialized upper bytes and byte-order
+  dependencies.
+* Sleeping entities close their burst after dequeue_entity() accounts the
+  final runtime.  Yield also accounts runtime before resetting a burst,
+  including SCHED_BATCH and the case with only one runnable task.
+* Fork caches are serialized separately inside tasklist_lock; cached task
+  counts use 32 bits and penalty sums use 64 bits for large process trees.
+* Nice weights and WALT/PELT load accounting retain their existing values;
+  burst penalties apply to virtual runtime, as in the legacy 3.1.8 patch.
+
+The port needs device boot and workload testing to assess responsiveness,
+throughput and battery impact on the target hardware.

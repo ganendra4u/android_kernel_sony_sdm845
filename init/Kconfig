@@ -1409,6 +1409,20 @@ config NET_NS
 
 endif # NAMESPACES
 
+config SCHED_BORE
+	bool "Burst-Oriented Response Enhancer"
+	default y
+	help
+	  Prefer tasks with short CPU bursts to improve desktop and mobile
+	  responsiveness under background CPU load.  This modifies CFS virtual
+	  runtime accounting using the BORE 3.1.8 algorithm; a burst ends when
+	  a task sleeps or yields the CPU.
+
+	  The feature can be disabled at runtime with kernel.sched_bore = 0.
+	  See Documentation/scheduler/sched-bore.txt for the tunables.
+
+	  If unsure, say Y.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS

@@ -18,6 +18,9 @@
  *
  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+ *
+ *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
+ *  Copyright (C) 2021-2023 Masahito Suzuki <firelzrd@gmail.com>
  */
 
 #include <linux/sched.h>
@@ -136,6 +139,93 @@ unsigned int sysctl_sched_wakeup_granularity = 1000000UL;
 unsigned int normalized_sysctl_sched_wakeup_granularity = 1000000UL;
 
 const_debug unsigned int sysctl_sched_migration_cost = 500000UL;
+
+static inline bool bore_enabled(void)
+{
+#ifdef CONFIG_SCHED_BORE
+	return likely(READ_ONCE(sched_bore));
+#else
+	return false;
+#endif
+}
+
+#ifdef CONFIG_SCHED_BORE
+int __read_mostly sched_bore = 1;
+int __read_mostly sched_burst_cache_lifetime = 60000000;
+int __read_mostly sched_burst_penalty_offset = 22;
+int __read_mostly sched_burst_penalty_scale = 1366;
+int __read_mostly sched_burst_smoothness_up = 1;
+int __read_mostly sched_burst_smoothness_down;
+int __read_mostly sched_burst_fork_atavistic = 2;
+
+#define MAX_BURST_PENALTY ((40U << 8) - 1)
+
+static inline u32 log2plus1_u64_u32f8(u64 value)
+{
+	int msb = fls64(value);
+	int excess_bits = msb - 9;
+	u8 fractional = excess_bits >= 0 ?
+		value >> excess_bits : value << -excess_bits;
+
+	return (msb << 8) | fractional;
+}
+
+static inline u32 calc_burst_penalty(u64 burst_time)
+{
+	u32 greed, tolerance, penalty, scaled_penalty;
+
+	greed = log2plus1_u64_u32f8(burst_time);
+	tolerance = READ_ONCE(sched_burst_penalty_offset) << 8;
+	penalty = max(0, (s32)greed - (s32)tolerance);
+	scaled_penalty = penalty * READ_ONCE(sched_burst_penalty_scale) >> 10;
+
+	return min(MAX_BURST_PENALTY, scaled_penalty);
+}
+
+static void update_burst_penalty(struct sched_entity *se)
+{
+	se->curr_burst_penalty = calc_burst_penalty(se->burst_time);
+	se->burst_penalty = max(se->prev_burst_penalty, se->curr_burst_penalty);
+}
+
+static inline u64 penalty_scale(u64 delta, struct sched_entity *se, bool half)
+{
+	u32 score = se->burst_penalty >> 8;
+
+	if (half)
+		score >>= 1;
+	return mul_u64_u32_shr(delta, sched_prio_to_wmult[score], 22);
+}
+
+static inline u32 binary_smooth(u32 new, u32 old)
+{
+	s32 increment = (s32)new - (s32)old;
+	int shift;
+
+	if (increment >= 0) {
+		shift = READ_ONCE(sched_burst_smoothness_up);
+		return old + (increment >> shift);
+	}
+	shift = READ_ONCE(sched_burst_smoothness_down);
+	return old - (-increment >> shift);
+}
+
+static void restart_burst(struct sched_entity *se)
+{
+	se->burst_penalty = binary_smooth(se->curr_burst_penalty,
+					se->prev_burst_penalty);
+	se->prev_burst_penalty = se->burst_penalty;
+	se->curr_burst_penalty = 0;
+	se->burst_time = 0;
+}
+
+static inline void vruntime_backstep(s64 *vdiff, struct sched_entity *se)
+{
+	u64 delta_exec = se->sum_exec_runtime - se->prev_sum_exec_runtime;
+
+	*vdiff += delta_exec - penalty_scale(delta_exec, se, false);
+}
+#endif /* CONFIG_SCHED_BORE */
 
 /*
  * The exponential sliding  window over which load is averaged for shares
@@ -693,12 +783,22 @@ int sched_proc_update_handler(struct ctl_table *table, int write,
 /*
  * delta /= w
  */
-static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
+static inline u64 calc_delta_fair_burst(u64 delta, struct sched_entity *se,
+					bool half)
 {
 	if (unlikely(se->load.weight != NICE_0_LOAD))
 		delta = __calc_delta(delta, NICE_0_LOAD, &se->load);
 
+#ifdef CONFIG_SCHED_BORE
+	if (bore_enabled())
+		delta = penalty_scale(delta, se, half);
+#endif
 	return delta;
+}
+
+static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
+{
+	return calc_delta_fair_burst(delta, se, false);
 }
 
 /*
@@ -752,7 +852,7 @@ static u64 sched_slice(struct cfs_rq *cfs_rq, struct sched_entity *se)
  */
 static u64 sched_vslice(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
-	return calc_delta_fair(sched_slice(cfs_rq, se), se);
+	return calc_delta_fair_burst(sched_slice(cfs_rq, se), se, true);
 }
 
 #ifdef CONFIG_SMP
@@ -885,7 +985,7 @@ static void update_curr(struct cfs_rq *cfs_rq)
 {
 	struct sched_entity *curr = cfs_rq->curr;
 	u64 now = rq_clock_task(rq_of(cfs_rq));
-	u64 delta_exec;
+	u64 delta_exec, delta_fair;
 
 	if (unlikely(!curr))
 		return;
@@ -902,7 +1002,14 @@ static void update_curr(struct cfs_rq *cfs_rq)
 	curr->sum_exec_runtime += delta_exec;
 	schedstat_add(cfs_rq->exec_clock, delta_exec);
 
-	curr->vruntime += calc_delta_fair(delta_exec, curr);
+#ifdef CONFIG_SCHED_BORE
+	curr->burst_time += delta_exec;
+	update_burst_penalty(curr);
+#endif
+	delta_fair = calc_delta_fair(delta_exec, curr);
+	if (bore_enabled())
+		delta_fair = max_t(u64, 1, delta_fair);
+	curr->vruntime += delta_fair;
 	update_min_vruntime(cfs_rq);
 
 	if (entity_is_task(curr)) {
@@ -5107,6 +5214,11 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	for_each_sched_entity(se) {
 		cfs_rq = cfs_rq_of(se);
 		dequeue_entity(cfs_rq, se, flags);
+#ifdef CONFIG_SCHED_BORE
+		/* Close the burst after accounting the final runtime. */
+		if (task_sleep)
+			restart_burst(se);
+#endif
 
 		/*
 		 * end evaluation on encountering a throttled cfs_rq
@@ -7903,6 +8015,11 @@ wakeup_preempt_entity(struct sched_entity *curr, struct sched_entity *se)
 {
 	s64 gran, vdiff = curr->vruntime - se->vruntime;
 
+#ifdef CONFIG_SCHED_BORE
+	if (bore_enabled())
+		vruntime_backstep(&vdiff, curr);
+#endif
+
 	if (vdiff <= 0)
 		return -1;
 
@@ -8188,21 +8305,25 @@ static void yield_task_fair(struct rq *rq)
 	struct task_struct *curr = rq->curr;
 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
 	struct sched_entity *se = &curr->se;
+	bool bore = bore_enabled();
 
 	/*
 	 * Are we the only task in the tree?
 	 */
-	if (unlikely(rq->nr_running == 1))
+	if (unlikely(rq->nr_running == 1) && !bore)
 		return;
 
 	clear_buddies(cfs_rq, se);
 
-	if (curr->policy != SCHED_BATCH) {
+	if (curr->policy != SCHED_BATCH || bore) {
 		update_rq_clock(rq);
 		/*
 		 * Update run-time statistics of the 'current'.
 		 */
 		update_curr(cfs_rq);
+#ifdef CONFIG_SCHED_BORE
+		restart_burst(se);
+#endif
 		/*
 		 * Tell update_rq_clock() that we've just updated,
 		 * so we don't do microscopic update in schedule()
@@ -8210,6 +8331,9 @@ static void yield_task_fair(struct rq *rq)
 		 */
 		rq_clock_skip_update(rq, true);
 	}
+
+	if (unlikely(rq->nr_running == 1))
+		return;
 
 	set_skip_buddy(se);
 }

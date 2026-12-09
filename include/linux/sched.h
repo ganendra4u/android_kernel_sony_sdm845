@@ -1550,6 +1550,12 @@ struct sched_entity {
 	u64			sum_exec_runtime;
 	u64			vruntime;
 	u64			prev_sum_exec_runtime;
+#ifdef CONFIG_SCHED_BORE
+	u64			burst_time;
+	u16			prev_burst_penalty;
+	u16			curr_burst_penalty;
+	u16			burst_penalty;
+#endif
 
 	u64			nr_migrations;
 
@@ -1817,6 +1823,9 @@ struct task_struct {
 	/* disallow userland-initiated cgroup migration */
 	unsigned no_cgroup_migration:1;
 #endif
+#ifdef CONFIG_LRU_GEN
+	unsigned			in_nonseq_fault:1;
+#endif
 
 	unsigned long atomic_flags; /* Flags needing atomic access. */
 
@@ -1842,6 +1851,13 @@ struct task_struct {
 	struct list_head children;	/* list of my children */
 	struct list_head sibling;	/* linkage in my parent's children list */
 	struct task_struct *group_leader;	/* threadgroup leader */
+#ifdef CONFIG_SCHED_BORE
+	u16 child_burst_cache;
+	u32 child_burst_count_cache;
+	u64 child_burst_last_cached;
+	u16 group_burst_cache;
+	u64 group_burst_last_cached;
+#endif
 
 	/*
 	 * ptraced is the list of tasks this task is using ptrace on.
@@ -3016,6 +3032,11 @@ extern void wake_up_new_task(struct task_struct *tsk);
  static inline void kick_process(struct task_struct *tsk) { }
 #endif
 extern int sched_fork(unsigned long clone_flags, struct task_struct *p);
+#ifdef CONFIG_SCHED_BORE
+void sched_post_fork(struct task_struct *p);
+#else
+static inline void sched_post_fork(struct task_struct *p) { }
+#endif
 extern void sched_dead(struct task_struct *p);
 #ifdef CONFIG_SCHED_WALT
 extern void sched_exit(struct task_struct *p);
