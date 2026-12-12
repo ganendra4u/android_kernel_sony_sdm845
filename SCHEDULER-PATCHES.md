@@ -1,5 +1,22 @@
 # Scheduler patches for jhKernel 4.9.227
 
+CASS is integrated as an optional CPU placement policy and enabled by
+`tama_apollo_dcm_defconfig` alongside BORE and WALT. References, adaptation
+details and build instructions are in
+[sched-cass.txt](Documentation/scheduler/sched-cass.txt). To build:
+
+```sh
+bash scripts/build-cass.sh
+```
+
+The CASS `Image.gz-dtb` build completed on 2026-12-11 with Clang 18.1.3.
+The image's embedded configuration enables CASS, BORE, WALT and SchedTune;
+gzip integrity and scheduler configuration/policy checks passed. The local
+verification record is in `out/cass-validation.txt`. Hardware testing is
+still required.
+
+The BORE validation records below describe the earlier BORE-only build.
+
 BORE 3.1.8 is applied to the source in this directory. The
 `tama_apollo_dcm_defconfig` and `out/.config` enable BORE and WALT:
 

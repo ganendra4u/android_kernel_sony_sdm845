@@ -500,6 +500,12 @@ struct cfs_rq {
 	u64 load_last_update_time_copy;
 #endif
 
+#if defined(CONFIG_SCHED_WALT) && \
+	(defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_SCHED_CASS))
+	/* CASS needs the CFS-only WALT sum even without bandwidth control. */
+	struct walt_sched_stats walt_stats;
+#endif
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	/*
 	 *   h_load = weight * f(tg)
@@ -529,10 +535,6 @@ struct cfs_rq {
 	struct task_group *tg;	/* group that "owns" this runqueue */
 
 #ifdef CONFIG_CFS_BANDWIDTH
-
-#ifdef CONFIG_SCHED_WALT
-	struct walt_sched_stats walt_stats;
-#endif
 
 	int runtime_enabled;
 	u64 runtime_expires;
@@ -1606,6 +1608,11 @@ extern void init_max_cpu_capacity(struct max_cpu_capacity *mcc);
 extern void update_group_capacity(struct sched_domain *sd, int cpu);
 
 extern void trigger_load_balance(struct rq *rq);
+
+#ifdef CONFIG_SCHED_CASS
+int cass_select_task_rq_rt(struct task_struct *p,
+			    const struct cpumask *lowest_mask);
+#endif
 
 extern void set_cpus_allowed_common(struct task_struct *p, const struct cpumask *new_mask);
 
@@ -2906,6 +2913,7 @@ static inline int same_freq_domain(int src_cpu, int dst_cpu)
 	return 1;
 }
 
+static inline int mark_reserved(int cpu) { return 0; }
 static inline void clear_reserved(int cpu) { }
 static inline int alloc_related_thread_groups(void) { return 0; }
 

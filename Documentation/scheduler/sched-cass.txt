@@ -1,0 +1,123 @@
+Capacity Aware Superset Scheduler (CASS) for jhKernel 4.9.227
+==========================================================
+
+References
+----------
+
+CASS is written by Sultan Alsawaf <sultan@kerneltoast.com>. The primary
+reference inspected for this backport is his gs201 implementation, including
+the task-fit and thermal-capacity handling:
+
+  https://github.com/kerneltoast/android_kernel_google_gs201/blob/73865f5ed462623ebcfda99e2ea7e27f82bbff28/kernel/sched/cass.c
+
+The Qualcomm port in YAAP's SM8150 tree was also inspected for its integration
+with the older sched_class interface and cpus_allowed:
+
+  https://github.com/yaap/kernel_oneplus_sm8150/blob/508104fa44b2b2ab986306a5f7e6b0b58623c620/kernel/sched/cass.c
+
+This is an adaptation to this vendor tree, not a patch that can be applied
+unchanged to arbitrary Linux 4.9 kernels. The original GPL-2.0 license and
+Sultan's copyright are retained in kernel/sched/cass.c.
+
+Operation
+---------
+
+CONFIG_SCHED_CASS selects CFS wakeup/fork CPUs according to utilization
+relative to CPU capacity, without clipping the utilization at capacity.
+CPU overload, task fit, relative load, idle status, synchronous wakeups,
+capacity, idle exit latency and cache affinity guide selection. An exec
+keeps the previous CPU. Linux 4.9's sd_flag argument is used for fork/exec;
+WF_SYNC is read from the separate wake_flags argument.
+
+The original architecture capacity is used for relative load comparisons.
+The cpufreq maximum and thermal_cap() bound the available maximum capacity.
+The existing scale_rt_capacity() accounts for time lost to RT, deadline,
+interrupts and stolen time. All capacity divisors are at least one.
+
+When both WALT utilization switches are enabled and window accounting is
+active, CASS uses WALT for both task and CPU demand. Per-CFS-runqueue WALT
+statistics are maintained even without CONFIG_CFS_BANDWIDTH so that RT
+demand is not counted as both CFS demand and lost capacity. WALT removes a
+sleeping task from the runnable sum, so CASS adds its demand to every CPU
+candidate, including its previous CPU. With PELT, the previous CPU already
+contains the sleeping task's utilization; a new task's utilization is added
+to every candidate on fork. If WALT is disabled, or either utilization
+switch is off, CASS uses PELT consistently for both sides of the comparison.
+
+Positive SchedTune task boosts provide a minimum utilization requirement;
+SCHED_BOOST_ON_BIG prefers the highest-capacity CPU allowed to the task.
+There is no uclamp API in this kernel, so this port uses SchedTune instead.
+The Snapdragon 845 has no unique prime CPU requiring the newer CASS prime
+CPU special case.
+
+RT placement uses the same capacity comparison only after cpupri_find()
+has selected eligible CPUs. This preserves priority ordering, affinity,
+isolation and the existing non-preemptible-CPU filtering. The normal RT
+push/pull and throttling paths continue to manage RT tasks.
+
+Only active CPUs in the permitted mask are candidates. CPUs isolated by
+core_ctl are skipped. If none remains, the CFS wrapper returns the previous
+CPU for core.c's affinity/hotplug/isolation fallback, while RT returns -1
+to its existing caller. Explicit RCU read locks protect idle_get_state();
+this kernel predates the RCU flavor unification assumed by newer CASS.
+
+CASS is compiled into fair.o by including cass.c; it is not a separate
+object in kernel/sched/Makefile. CONFIG_SCHED_CASS depends on CONFIG_SMP.
+The tama_apollo_dcm_defconfig enables it. BORE continues to control CFS
+burst/vruntime accounting, while CASS controls CPU selection. WALT load
+accounting, governor updates and the existing periodic balancer remain
+part of this vendor scheduler. CASS selection takes precedence over the
+EAS CPU-selection path when CONFIG_SCHED_CASS=y.
+
+Build
+-----
+
+The build helper uses clang, ld.lld and aarch64-linux-gnu binutils from
+PATH. Clang 18.1.3 is the available toolchain used for verification. It
+retains this tree's existing Clang compatibility flags for vendor code.
+Run from the repository root:
+
+  bash scripts/build-cass.sh
+
+It updates an existing out/.config with CONFIG_SCHED_CASS=y and runs
+olddefconfig. If the output directory has no .config, it first generates
+tama_apollo_dcm_defconfig. The default target is Image.gz-dtb. Examples:
+
+  JOBS=16 bash scripts/build-cass.sh
+  OUT_DIR=out-cass bash scripts/build-cass.sh
+  bash scripts/build-cass.sh kernel/sched/fair.o kernel/sched/rt.o
+
+For another Sony Tama device, generate its own defconfig and enable
+CONFIG_SCHED_CASS before building, or set DEFCONFIG and a fresh OUT_DIR.
+An Apollo DCM image is specific to that device's configuration.
+
+The default image is written to out/arch/arm64/boot/Image.gz-dtb. The boot
+log prints "CASS: Capacity Aware Superset Scheduler enabled"; IKCONFIG also
+exposes CONFIG_SCHED_CASS=y. Device boot, suspend, thermal behavior, RT/audio
+latency and battery/performance results require testing on the hardware.
+
+Validation (2026-12-11)
+-----------------------
+
+- Full Image.gz-dtb build completed with Clang 18.1.3 and ld.lld, using
+  the Apollo DCM configuration with CASS, BORE, WALT and SchedTune enabled.
+- gzip -t passed. Extracting the image's embedded configuration confirmed
+  CONFIG_SCHED_CASS=y and CONFIG_MACH_SONY_APOLLO_DCM=y. System.map contains
+  cass_select_task_rq_rt and cass_best_cpu, and the compiled CFS selection
+  function calls cass_best_cpu.
+- Scheduler object builds passed with CASS disabled, WALT disabled, PELT
+  plus CFS bandwidth control, and WALT without group scheduling/SchedTune.
+  WALT and CFS bandwidth control are mutually exclusive in this tree's
+  Kconfig; the bandwidth build therefore uses PELT.
+- Host tests including the actual cass.c passed with AddressSanitizer and
+  UndefinedBehaviorSanitizer for WALT/SchedTune, PELT/SchedTune and PELT
+  without SchedTune. Each variant ran deterministic wake/fork, sync wake,
+  overload, thermal capacity and RT-mask cases plus 20,000 randomized
+  affinity/active/isolated-CPU/capacity/RT-mask cases.
+- checkpatch reported no errors or warnings for cass.c. The scheduler
+  builds additionally enabled errors for implicit declarations and
+  incompatible pointer/integer conversions, despite the broader vendor
+  compatibility flags used by the full image build.
+
+The build is ready for device testing. Hardware boot and runtime results
+are not covered by these compile and policy checks.

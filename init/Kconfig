@@ -1409,6 +1409,21 @@ config NET_NS
 
 endif # NAMESPACES
 
+config SCHED_CASS
+	bool "Capacity Aware Superset Scheduler"
+	depends on SMP
+	help
+	  Use Sultan Alsawaf's CASS policy to select CPUs according to their
+	  relative utilization and capacity, with idle latency and cache
+	  affinity as tie breakers. This replaces CFS wakeup placement and
+	  selects among the CPUs eligible for RT load balancing.
+
+	  This port supports WALT and PELT load tracking, SchedTune boosts,
+	  thermal capacity limits and CPU isolation. It can be used with BORE.
+	  See Documentation/scheduler/sched-cass.txt for details.
+
+	  If unsure, say N.
+
 config SCHED_BORE
 	bool "Burst-Oriented Response Enhancer"
 	default y

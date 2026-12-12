@@ -49,17 +49,20 @@ static void walt_fixup_nr_big_tasks(struct rq *rq, struct task_struct *p,
 				    int delta, bool inc);
 #endif /* CONFIG_SCHED_WALT */
 
-#if defined(CONFIG_SCHED_WALT) && defined(CONFIG_CFS_BANDWIDTH)
+#if defined(CONFIG_SCHED_WALT) && \
+	(defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_SCHED_CASS))
 
 static void walt_init_cfs_rq_stats(struct cfs_rq *cfs_rq);
 static void walt_inc_cfs_rq_stats(struct cfs_rq *cfs_rq,
 				  struct task_struct *p);
 static void walt_dec_cfs_rq_stats(struct cfs_rq *cfs_rq,
 				  struct task_struct *p);
+#ifdef CONFIG_CFS_BANDWIDTH
 static void walt_inc_throttled_cfs_rq_stats(struct walt_sched_stats *stats,
 					    struct cfs_rq *cfs_rq);
 static void walt_dec_throttled_cfs_rq_stats(struct walt_sched_stats *stats,
 					    struct cfs_rq *cfs_rq);
+#endif
 #else
 static inline void walt_init_cfs_rq_stats(struct cfs_rq *cfs_rq) {}
 static inline void
@@ -4910,7 +4913,6 @@ static void init_cfs_rq_runtime(struct cfs_rq *cfs_rq)
 {
 	cfs_rq->runtime_enabled = 0;
 	INIT_LIST_HEAD(&cfs_rq->throttled_list);
-	walt_init_cfs_rq_stats(cfs_rq);
 }
 
 void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
@@ -4971,30 +4973,6 @@ static void __maybe_unused unthrottle_offline_cfs_rqs(struct rq *rq)
 	}
 }
 
-#ifdef CONFIG_SCHED_WALT
-static void walt_fixup_cumulative_runnable_avg_fair(struct rq *rq,
-						    struct task_struct *p,
-						    u64 new_task_load)
-{
-	struct cfs_rq *cfs_rq;
-	struct sched_entity *se = &p->se;
-	s64 task_load_delta = (s64)new_task_load - p->ravg.demand;
-
-	for_each_sched_entity(se) {
-		cfs_rq = cfs_rq_of(se);
-
-		cfs_rq->cumulative_runnable_avg += task_load_delta;
-		if (cfs_rq_throttled(cfs_rq))
-			break;
-	}
-
-	/* Fix up rq only if we didn't find any throttled cfs_rq */
-	if (!se)
-		walt_fixup_cumulative_runnable_avg(rq, p, new_task_load);
-}
-
-#endif /* CONFIG_SCHED_WALT */
-
 #else /* CONFIG_CFS_BANDWIDTH */
 static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq)
 {
@@ -5037,10 +5015,32 @@ static inline void destroy_cfs_bandwidth(struct cfs_bandwidth *cfs_b) {}
 static inline void update_runtime_enabled(struct rq *rq) {}
 static inline void unthrottle_offline_cfs_rqs(struct rq *rq) {}
 
+#endif /* CONFIG_CFS_BANDWIDTH */
+
+#if defined(CONFIG_SCHED_WALT) && \
+	(defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_SCHED_CASS))
+static void walt_fixup_cumulative_runnable_avg_fair(struct rq *rq,
+						    struct task_struct *p,
+						    u64 new_task_load)
+{
+	struct cfs_rq *cfs_rq;
+	struct sched_entity *se = &p->se;
+	s64 task_load_delta = (s64)new_task_load - task_load(p);
+
+	for_each_sched_entity(se) {
+		cfs_rq = cfs_rq_of(se);
+		cfs_rq->walt_stats.cumulative_runnable_avg += task_load_delta;
+		if (cfs_rq_throttled(cfs_rq))
+			break;
+	}
+
+	if (!se)
+		walt_fixup_cumulative_runnable_avg(rq, p, new_task_load);
+}
+#else
 #define walt_fixup_cumulative_runnable_avg_fair \
 	walt_fixup_cumulative_runnable_avg
-
-#endif /* CONFIG_CFS_BANDWIDTH */
+#endif
 
 /**************************************************
  * CFS operations on tasks:
@@ -7836,6 +7836,11 @@ out:
 	return target_cpu;
 }
 
+#ifdef CONFIG_SCHED_CASS
+static unsigned long scale_rt_capacity(int cpu);
+#include "cass.c"
+#endif
+
 /*
  * select_task_rq_fair: Select target runqueue for the waking task in domains
  * that have the 'sd_flag' flag set. In practice, this is SD_BALANCE_WAKE,
@@ -7856,6 +7861,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int sd_flag, int wake_f
 	int new_cpu = prev_cpu;
 	int want_affine = 0;
 	int sync = wake_flags & WF_SYNC;
+
+#ifdef CONFIG_SCHED_CASS
+	return cass_select_task_rq_fair(p, prev_cpu, sd_flag, wake_flags);
+#endif
 
 	if (sd_flag & SD_BALANCE_WAKE) {
 		record_wakee(p);
@@ -11717,6 +11726,7 @@ static void set_curr_task_fair(struct rq *rq)
 
 void init_cfs_rq(struct cfs_rq *cfs_rq)
 {
+	walt_init_cfs_rq_stats(cfs_rq);
 	cfs_rq->tasks_timeline = RB_ROOT;
 	cfs_rq->min_vruntime = (u64)(-(1LL << 20));
 #ifndef CONFIG_64BIT
@@ -12050,6 +12060,9 @@ void show_numa_stats(struct task_struct *p, struct seq_file *m)
 
 __init void init_sched_fair_class(void)
 {
+#ifdef CONFIG_SCHED_CASS
+	pr_info("CASS: Capacity Aware Superset Scheduler enabled\n");
+#endif
 #ifdef CONFIG_SMP
 	open_softirq(SCHED_SOFTIRQ, run_rebalance_domains);
 
@@ -12064,7 +12077,7 @@ __init void init_sched_fair_class(void)
 /* WALT sched implementation begins here */
 #ifdef CONFIG_SCHED_WALT
 
-#ifdef CONFIG_CFS_BANDWIDTH
+#if defined(CONFIG_CFS_BANDWIDTH) || defined(CONFIG_SCHED_CASS)
 
 static void walt_init_cfs_rq_stats(struct cfs_rq *cfs_rq)
 {
@@ -12087,6 +12100,7 @@ static void walt_dec_cfs_rq_stats(struct cfs_rq *cfs_rq, struct task_struct *p)
 				      -(s64)p->ravg.pred_demand);
 }
 
+#ifdef CONFIG_CFS_BANDWIDTH
 static void walt_inc_throttled_cfs_rq_stats(struct walt_sched_stats *stats,
 					    struct cfs_rq *tcfs_rq)
 {
@@ -12122,6 +12136,7 @@ static void walt_dec_throttled_cfs_rq_stats(struct walt_sched_stats *stats,
 		walt_fixup_cum_window_demand(rq,
 			-tcfs_rq->walt_stats.cumulative_runnable_avg);
 }
+#endif /* CONFIG_CFS_BANDWIDTH */
 
 static void walt_fixup_sched_stats_fair(struct rq *rq, struct task_struct *p,
 				       u32 new_task_load, u32 new_pred_demand)
@@ -12171,6 +12186,23 @@ static void walt_fixup_nr_big_tasks(struct rq *rq, struct task_struct *p,
 		walt_adjust_nr_big_tasks(rq, delta, inc);
 }
 
+#else /* !CONFIG_CFS_BANDWIDTH && !CONFIG_SCHED_CASS */
+
+static void walt_fixup_sched_stats_fair(struct rq *rq, struct task_struct *p,
+				       u32 new_task_load, u32 new_pred_demand)
+{
+	fixup_walt_sched_stats_common(rq, p, new_task_load, new_pred_demand);
+}
+
+static void walt_fixup_nr_big_tasks(struct rq *rq, struct task_struct *p,
+				    int delta, bool inc)
+{
+	walt_adjust_nr_big_tasks(rq, delta, inc);
+}
+
+#endif /* CONFIG_CFS_BANDWIDTH || CONFIG_SCHED_CASS */
+
+#ifdef CONFIG_CFS_BANDWIDTH
 /*
  * Check if task is part of a hierarchy where some cfs_rq does not have any
  * runtime left.
@@ -12199,18 +12231,6 @@ static int task_will_be_throttled(struct task_struct *p)
 }
 
 #else /* CONFIG_CFS_BANDWIDTH */
-
-static void walt_fixup_sched_stats_fair(struct rq *rq, struct task_struct *p,
-				       u32 new_task_load, u32 new_pred_demand)
-{
-	fixup_walt_sched_stats_common(rq, p, new_task_load, new_pred_demand);
-}
-
-static void walt_fixup_nr_big_tasks(struct rq *rq, struct task_struct *p,
-				    int delta, bool inc)
-{
-	walt_adjust_nr_big_tasks(rq, delta, inc);
-}
 
 static int task_will_be_throttled(struct task_struct *p)
 {
