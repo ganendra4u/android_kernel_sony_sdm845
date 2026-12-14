@@ -47,10 +47,12 @@ static unsigned long cass_task_util(struct task_struct *p, bool use_walt)
 		return div64_u64(READ_ONCE(p->ravg.demand),
 				 sched_ravg_window >> SCHED_CAPACITY_SHIFT);
 #endif
+	if (sched_feat(UTIL_EST))
+		return max(READ_ONCE(p->se.avg.util_avg), _task_util_est(p));
 	return READ_ONCE(p->se.avg.util_avg);
 }
 
-static void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
+static void cass_cpu_util(struct cass_cpu_cand *c, bool drop_waker,
 			  bool use_walt)
 {
 	struct rq *rq = cpu_rq(c->cpu);
@@ -69,21 +71,39 @@ static void cass_cpu_util(struct cass_cpu_cand *c, int this_cpu, bool sync,
 #endif
 
 	/* A synchronous waker is expected to give up its CPU shortly. */
-	if (sync && c->cpu == this_cpu &&
-	    current->sched_class == &fair_sched_class)
-		c->util -= min(c->util, cass_task_util(current, use_walt));
+	if (drop_waker) {
+		unsigned long util = use_walt ? cass_task_util(current, true) :
+				     READ_ONCE(current->se.avg.util_avg);
+
+		c->util -= min(c->util, util);
+	}
 
 	cap_orig = max(arch_scale_cpu_capacity(NULL, c->cpu), 1UL);
 	c->cap_max = (cap_orig * arch_scale_max_freq_capacity(NULL, c->cpu)) >>
 		     SCHED_CAPACITY_SHIFT;
 	c->cap_max = max(min(c->cap_max, thermal_cap(c->cpu)), 1UL);
 
-	/* In 4.9, rt_avg includes RT, deadline, IRQ and stolen CPU time. */
-	hard_util = cap_orig - ((cap_orig * scale_rt_capacity(c->cpu)) >>
-				SCHED_CAPACITY_SHIFT);
+	/* PELT reports remaining capacity in this CPU's own units. */
+	hard_util = cap_orig - min(cap_orig, scale_rt_capacity(c->cpu));
 	c->cap = c->cap_max - min(hard_util, c->cap_max - 1);
 	c->cap_no_therm = cap_orig - min(hard_util, cap_orig - 1);
 	c->eff_util = hard_util;
+}
+
+static unsigned long cass_pelt_util(struct rq *rq, unsigned long util,
+				    bool drop_waker)
+{
+	unsigned long est;
+
+	if (!sched_feat(UTIL_EST))
+		return util;
+
+	/* Undo the synchronous waker's util_est_enqueue() contribution. */
+	est = READ_ONCE(rq->cfs.avg.util_est.enqueued);
+	if (drop_waker)
+		est -= min(est, _task_util_est(current) | UTIL_AVG_UNCHANGED);
+
+	return max(util, est);
 }
 
 static bool cass_task_fits(unsigned long util, unsigned long capacity)
@@ -165,6 +185,8 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		struct cpuidle_state *idle_state;
 		struct rq *rq = cpu_rq(cpu);
 		unsigned long cap_orig;
+		bool drop_waker = sync && cpu == this_cpu &&
+				  current->sched_class == &fair_sched_class;
 
 		if (cpu_isolated(cpu) ||
 		    !cpumask_test_cpu(cpu, tsk_cpus_allowed(p)))
@@ -181,7 +203,7 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		}
 
 		curr->cpu = cpu;
-		cass_cpu_util(curr, this_cpu, sync, use_walt);
+		cass_cpu_util(curr, drop_waker, use_walt);
 		if (best && curr->cap_max < min_util &&
 		    curr->cap_max < best->cap_max)
 			continue;
@@ -207,10 +229,19 @@ static int cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
 		/*
 		 * WALT counts runnable tasks only; a waking task is no longer
 		 * in its old runqueue's sum. PELT retains a sleeping task's
-		 * load on its old CPU; a newly forked task is not added yet.
+		 * measured load on its old CPU. Replace it with the wakeup
+		 * estimate, accounting for other runnable tasks' estimates.
 		 */
-		if (use_walt || fork || cpu != task_cpu(p))
-			curr->util += p_util;
+		if (!use_walt) {
+			if (!rt && !fork && cpu == task_cpu(p)) {
+				unsigned long util;
+
+				util = READ_ONCE(p->se.avg.util_avg);
+				curr->util -= min(curr->util, util);
+			}
+			curr->util = cass_pelt_util(rq, curr->util, drop_waker);
+		}
+		curr->util += p_util;
 
 		curr->eff_util = max(curr->eff_util + curr->util, min_util);
 		curr->util = div64_ul((u64)max(curr->util, min_util) *

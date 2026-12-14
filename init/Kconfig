@@ -414,6 +414,31 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config HAVE_SCHED_AVG_IRQ
+	def_bool y
+	depends on IRQ_TIME_ACCOUNTING || PARAVIRT_TIME_ACCOUNTING
+	depends on SMP
+
+choice
+	prompt "PELT utilization half-life"
+	depends on SMP
+	default PELT_UTIL_HALFLIFE_32
+	help
+	  Time for the load and utilization signals to cover half the
+	  distance to a new steady state. Shorter periods react faster
+	  to interactive workloads and decay faster when tasks sleep.
+
+config PELT_UTIL_HALFLIFE_32
+	bool "32 ms"
+
+config PELT_UTIL_HALFLIFE_16
+	bool "16 ms"
+
+config PELT_UTIL_HALFLIFE_8
+	bool "8 ms"
+
+endchoice
+
 config BSD_PROCESS_ACCT
 	bool "BSD Process Accounting"
 	depends on MULTIUSER

@@ -31,18 +31,23 @@ WF_SYNC is read from the separate wake_flags argument.
 
 The original architecture capacity is used for relative load comparisons.
 The cpufreq maximum and thermal_cap() bound the available maximum capacity.
-The existing scale_rt_capacity() accounts for time lost to RT, deadline,
-interrupts and stolen time. All capacity divisors are at least one.
+scale_rt_capacity() uses PELT for RT, deadline and IRQ utilization in units
+of the target CPU's capacity. All capacity divisors are at least one.
 
 When both WALT utilization switches are enabled and window accounting is
 active, CASS uses WALT for both task and CPU demand. Per-CFS-runqueue WALT
 statistics are maintained even without CONFIG_CFS_BANDWIDTH so that RT
 demand is not counted as both CFS demand and lost capacity. WALT removes a
 sleeping task from the runnable sum, so CASS adds its demand to every CPU
-candidate, including its previous CPU. With PELT, the previous CPU already
-contains the sleeping task's utilization; a new task's utilization is added
-to every candidate on fork. If WALT is disabled, or either utilization
-switch is off, CASS uses PELT consistently for both sides of the comparison.
+candidate, including its previous CPU.
+
+Apollo DCM uses PELT with a 16 ms half-life. For a waking CFS task, CASS
+subtracts its measured load from the previous CPU before adding its wakeup
+estimate to each candidate. A new task has no previous load to subtract.
+With UTIL_EST enabled, other runnable tasks' estimates provide a lower bound
+on CPU demand. A synchronous wake discounts the waker from both measured
+and estimated demand. CASS also uses PELT when either WALT utilization
+switch is off.
 
 Positive SchedTune task boosts provide a minimum utilization requirement;
 SCHED_BOOST_ON_BIG prefers the highest-capacity CPU allowed to the task.
@@ -64,10 +69,10 @@ this kernel predates the RCU flavor unification assumed by newer CASS.
 CASS is compiled into fair.o by including cass.c; it is not a separate
 object in kernel/sched/Makefile. CONFIG_SCHED_CASS depends on CONFIG_SMP.
 The tama_apollo_dcm_defconfig enables it. BORE continues to control CFS
-burst/vruntime accounting, while CASS controls CPU selection. WALT load
-accounting, governor updates and the existing periodic balancer remain
-part of this vendor scheduler. CASS selection takes precedence over the
-EAS CPU-selection path when CONFIG_SCHED_CASS=y.
+burst/vruntime accounting, while CASS controls CPU selection. The periodic
+balancer remains active. WALT is optional. On Apollo DCM the WALT-driven
+core_ctl cluster management is inactive. CASS selection takes precedence
+over the EAS CPU-selection path when CONFIG_SCHED_CASS=y.
 
 Build
 -----
@@ -96,8 +101,19 @@ log prints "CASS: Capacity Aware Superset Scheduler enabled"; IKCONFIG also
 exposes CONFIG_SCHED_CASS=y. Device boot, suspend, thermal behavior, RT/audio
 latency and battery/performance results require testing on the hardware.
 
-Validation (2026-12-11)
------------------------
+PELT validation (2026-12-14)
+----------------------------
+
+Apollo DCM and Akari scheduler builds passed with stricter type checks.
+Host tests compiled the updated cass.c with AddressSanitizer and
+UndefinedBehaviorSanitizer for PELT with and without SchedTune and for WALT
+with SchedTune. Each variant passed deterministic placement tests, including
+the PELT wakeup estimate and synchronous handoff cases, and 20,000 randomized
+CPU mask, utilization, capacity and RT placement cases. See the current
+Apollo DCM configuration and hardware test scope in SCHEDULER-PATCHES.md.
+
+Earlier WALT validation (2026-12-11)
+------------------------------------
 
 - Full Image.gz-dtb build completed with Clang 18.1.3 and ld.lld, using
   the Apollo DCM configuration with CASS, BORE, WALT and SchedTune enabled.

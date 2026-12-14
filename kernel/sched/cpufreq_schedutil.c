@@ -70,6 +70,7 @@ struct sugov_cpu {
 	u64 last_update;
 
 	struct sched_walt_cpu_load walt_load;
+	unsigned long bw_dl;
 
 	/* The fields below are only needed when sharing a policy. */
 	unsigned long util;
@@ -139,8 +140,11 @@ static void sugov_update_commit(struct sugov_policy *sg_policy, u64 time,
 	if (sg_policy->next_freq == next_freq)
 		return;
 
-	if (sugov_up_down_rate_limit(sg_policy, time, next_freq))
+	if (sg_policy->next_freq != UINT_MAX &&
+	    sugov_up_down_rate_limit(sg_policy, time, next_freq)) {
+		sg_policy->cached_raw_freq = 0;
 		return;
+	}
 
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
@@ -197,18 +201,38 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return cpufreq_driver_resolve_freq(policy, freq);
 }
 
+static bool use_pelt(void)
+{
+#ifdef CONFIG_SCHED_WALT
+	return !sysctl_sched_use_walt_cpu_util || walt_disabled;
+#else
+	return true;
+#endif
+}
+
 static void sugov_get_util(unsigned long *util, unsigned long *max, int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
-	unsigned long cfs_max;
 	struct sugov_cpu *loadcpu = &per_cpu(sugov_cpu, cpu);
+	unsigned long irq;
 
-	cfs_max = arch_scale_cpu_capacity(NULL, cpu);
-
-	*util = min(rq->cfs.avg.util_avg, cfs_max);
-	*max = cfs_max;
-
+	*max = arch_scale_cpu_capacity(NULL, cpu);
+	/* Keep the local SchedTune boost on the CFS utilization signal. */
 	*util = boosted_cpu_util(cpu, &loadcpu->walt_load);
+	if (!use_pelt())
+		return;
+
+	loadcpu->bw_dl = cpu_bw_dl(rq);
+	irq = cpu_util_irq(rq);
+	*util += cpu_util_rt(rq);
+	if (irq >= *max || *util + cpu_util_dl(rq) >= *max) {
+		*util = *max;
+		return;
+	}
+
+	/* IRQ time is outside PELT's task clock. Reserve active DL bandwidth. */
+	*util = *util * (*max - irq) / *max;
+	*util = min(*max, *util + irq + loadcpu->bw_dl);
 }
 
 static void sugov_set_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
@@ -255,7 +279,7 @@ static void sugov_track_cycles(struct sugov_policy *sg_policy,
 {
 	u64 delta_ns, cycles;
 
-	if (unlikely(!sysctl_sched_use_walt_cpu_util))
+	if (use_pelt())
 		return;
 
 	/* Track cycles in current window */
@@ -273,7 +297,7 @@ static void sugov_calc_avg_cap(struct sugov_policy *sg_policy, u64 curr_ws,
 	u64 last_ws = sg_policy->last_ws;
 	unsigned int avg_freq;
 
-	if (unlikely(!sysctl_sched_use_walt_cpu_util))
+	if (use_pelt())
 		return;
 
 	BUG_ON(curr_ws < last_ws);
@@ -306,7 +330,7 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	unsigned long cpu_util = sg_cpu->util;
 	bool is_hiload;
 
-	if (unlikely(!sysctl_sched_use_walt_cpu_util))
+	if (use_pelt())
 		return;
 
 	is_hiload = (cpu_util >= mult_frac(sg_policy->avg_cap,
@@ -354,6 +378,9 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	sugov_set_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
 
+	if (use_pelt() && cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
+		sg_policy->need_freq_update = true;
+
 	if (!sugov_should_update_freq(sg_policy, time))
 		return;
 
@@ -388,8 +415,11 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		 * Do not reduce the frequency if the CPU has not been idle
 		 * recently, as the reduction is likely to be premature then.
 		 */
-		if (busy && next_f < sg_policy->next_freq)
+		if (busy && next_f < sg_policy->next_freq &&
+		    sg_policy->next_freq != UINT_MAX) {
 			next_f = sg_policy->next_freq;
+			sg_policy->cached_raw_freq = 0;
+		}
 	}
 
 	sugov_update_commit(sg_policy, time, next_f);
@@ -425,7 +455,7 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 
 		j_util = j_sg_cpu->util;
 		j_max = j_sg_cpu->max;
-		if (j_util * max >= j_max * util) {
+		if (j_util * max > j_max * util) {
 			util = j_util;
 			max = j_max;
 		}
@@ -448,11 +478,12 @@ static void sugov_update_shared(struct update_util_data *hook, u64 time,
 	if (!sg_policy->tunables->pl && flags & SCHED_CPUFREQ_PL)
 		return;
 
-	sugov_get_util(&util, &max, sg_cpu->cpu);
-
 	flags &= ~SCHED_CPUFREQ_RT_DL;
 
 	raw_spin_lock(&sg_policy->update_lock);
+	if (use_pelt() && cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
+		sg_policy->need_freq_update = true;
+	sugov_get_util(&util, &max, sg_cpu->cpu);
 
 	if (sg_policy->max != max) {
 		sg_policy->max = max;

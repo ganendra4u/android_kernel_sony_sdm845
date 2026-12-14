@@ -1169,7 +1169,8 @@ static int __init core_ctl_init(void)
 	unsigned int cpu;
 	struct cpumask cpus = *cpu_possible_mask;
 
-	if (should_skip(cpu_possible_mask))
+	/* Only WALT drives periodic core_ctl_check() updates in this tree. */
+	if (!IS_ENABLED(CONFIG_SCHED_WALT) || should_skip(cpu_possible_mask))
 		return 0;
 
 #ifdef CONFIG_SCHED_CORE_ROTATE

@@ -88,12 +88,15 @@ static inline bool mm_is_oom_victim(struct mm_struct *mm)
 	return test_bit(MMF_OOM_VICTIM, &mm->flags);
 }
 
+void __oom_reap_task_mm(struct mm_struct *mm);
+
 extern unsigned long oom_badness(struct task_struct *p,
 		struct mem_cgroup *memcg, const nodemask_t *nodemask,
 		unsigned long totalpages);
 
 extern bool out_of_memory(struct oom_control *oc);
 
+extern void mark_oom_victim(struct task_struct *tsk);
 extern void exit_oom_victim(void);
 
 extern int register_oom_notifier(struct notifier_block *nb);

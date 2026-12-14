@@ -38,12 +38,13 @@ config ANDROID_LOW_MEMORY_KILLER_TNG
 
 config ANDROID_LOW_MEMORY_KILLER_TNG_VMPRESSURE
 	bool "Android Low Memory Killer TNG vmpressure"
+	depends on ANDROID_LOW_MEMORY_KILLER_TNG
 	---help---
 	  This hooks in to qualcomm vmpressure notifiers for kernel tasks.
 
 config ANDROID_LOW_MEMORY_KILLER_TNG_PSI
 	bool "Android Low Memory Killer TNG PSI"
-	depends on PSI
+	depends on ANDROID_LOW_MEMORY_KILLER_TNG && PSI
 	---help---
 	  Use PSI memory pressure to hint lowmemorykiller TNG about currect memory needs.
 
@@ -58,6 +59,7 @@ config ANDROID_LOW_MEMORY_KILLER_AUTODETECT_OOM_ADJ_VALUES
 
 config ANDROID_LOW_MEMORY_KILLER_STATS
 	bool "Android Low Memory Killer: collect statistics"
+	depends on ANDROID_LOW_MEMORY_KILLER || ANDROID_LOW_MEMORY_KILLER_TNG
 	default n
 	help
 	  Create a file in /proc/lmkstats that includes
