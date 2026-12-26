@@ -185,8 +185,8 @@ struct mem_cgroup {
 	struct page_counter kmem;
 	struct page_counter tcpmem;
 
-	/* Normal memory consumption range */
-	unsigned long low;
+	/* Effective memory.low during a top-down reclaim walk. */
+	unsigned long elow;
 	unsigned long high;
 
 	/* Range enforcement for interrupt charges */

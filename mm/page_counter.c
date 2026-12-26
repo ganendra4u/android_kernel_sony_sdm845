@@ -12,6 +12,27 @@
 #include <linux/bug.h>
 #include <asm/page.h>
 
+/* Account only the portion of each child's protection it actually uses. */
+static void propagate_low_usage(struct page_counter *c, unsigned long usage)
+{
+	unsigned long low = READ_ONCE(c->low);
+	long protected, delta;
+
+	if (!c->parent || (!low && !atomic_long_read(&c->low_usage)))
+		return;
+
+	protected = min(usage, low);
+	delta = protected - atomic_long_xchg(&c->low_usage, protected);
+	if (delta)
+		atomic_long_add(delta, &c->parent->children_low_usage);
+}
+
+void page_counter_set_low(struct page_counter *counter, unsigned long low)
+{
+	WRITE_ONCE(counter->low, low);
+	propagate_low_usage(counter, page_counter_read(counter));
+}
+
 /**
  * page_counter_cancel - take pages out of the local counter
  * @counter: counter
@@ -22,6 +43,7 @@ void page_counter_cancel(struct page_counter *counter, unsigned long nr_pages)
 	long new;
 
 	new = atomic_long_sub_return(nr_pages, &counter->count);
+	propagate_low_usage(counter, new);
 	/* More uncharges than charges? */
 	WARN_ON_ONCE(new < 0);
 }
@@ -41,6 +63,7 @@ void page_counter_charge(struct page_counter *counter, unsigned long nr_pages)
 		long new;
 
 		new = atomic_long_add_return(nr_pages, &c->count);
+		propagate_low_usage(c, new);
 		/*
 		 * This is indeed racy, but we can live with some
 		 * inaccuracy in the watermark.
@@ -83,7 +106,7 @@ bool page_counter_try_charge(struct page_counter *counter,
 		 */
 		new = atomic_long_add_return(nr_pages, &c->count);
 		if (new > c->limit) {
-			atomic_long_sub(nr_pages, &c->count);
+			page_counter_cancel(c, nr_pages);
 			/*
 			 * This is racy, but we can live with some
 			 * inaccuracy in the failcnt.
@@ -92,6 +115,7 @@ bool page_counter_try_charge(struct page_counter *counter,
 			*fail = c;
 			goto failed;
 		}
+		propagate_low_usage(c, new);
 		/*
 		 * Just like with failcnt, we can live with some
 		 * inaccuracy in the watermark.

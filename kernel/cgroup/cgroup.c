@@ -1796,6 +1796,10 @@ static int parse_cgroup_root_flags(char *data, unsigned int *root_flags)
 			*root_flags |= CGRP_ROOT_NS_DELEGATE;
 			continue;
 		}
+		if (!strcmp(token, "memory_recursiveprot")) {
+			*root_flags |= CGRP_ROOT_MEMORY_RECURSIVE_PROT;
+			continue;
+		}
 
 		pr_err("cgroup2: unknown option \"%s\"\n", token);
 		return -EINVAL;
@@ -1806,18 +1810,23 @@ static int parse_cgroup_root_flags(char *data, unsigned int *root_flags)
 
 static void apply_cgroup_root_flags(unsigned int root_flags)
 {
-	if (current->nsproxy->cgroup_ns == &init_cgroup_ns) {
-		if (root_flags & CGRP_ROOT_NS_DELEGATE)
-			cgrp_dfl_root.flags |= CGRP_ROOT_NS_DELEGATE;
-		else
-			cgrp_dfl_root.flags &= ~CGRP_ROOT_NS_DELEGATE;
-	}
+	const unsigned int mask = CGRP_ROOT_NS_DELEGATE |
+				  CGRP_ROOT_MEMORY_RECURSIVE_PROT;
+
+	if (current->nsproxy->cgroup_ns == &init_cgroup_ns)
+		WRITE_ONCE(cgrp_dfl_root.flags,
+			   (READ_ONCE(cgrp_dfl_root.flags) & ~mask) |
+			   (root_flags & mask));
 }
 
 static int cgroup_show_options(struct seq_file *seq, struct kernfs_root *kf_root)
 {
-	if (cgrp_dfl_root.flags & CGRP_ROOT_NS_DELEGATE)
+	unsigned int flags = READ_ONCE(cgrp_dfl_root.flags);
+
+	if (flags & CGRP_ROOT_NS_DELEGATE)
 		seq_puts(seq, ",nsdelegate");
+	if (flags & CGRP_ROOT_MEMORY_RECURSIVE_PROT)
+		seq_puts(seq, ",memory_recursiveprot");
 	return 0;
 }
 
@@ -1976,7 +1985,8 @@ int cgroup_setup_root(struct cgroup_root *root, u16 ss_mask)
 		goto exit_root_id;
 	}
 	root_cgrp->kn = root->kf_root->kn;
-	WARN_ON_ONCE(cgroup_id(root_cgrp) != 1);
+	/* The full kernfs ID also includes the inode generation. */
+	WARN_ON_ONCE(cgroup_ino(root_cgrp) != 1);
 	root_cgrp->ancestor_ids[0] = cgroup_id(root_cgrp);
 
 	ret = css_populate_dir(&root_cgrp->self);
@@ -3428,26 +3438,31 @@ static int cgroup_events_show(struct seq_file *seq, void *v)
 }
 
 #ifdef CONFIG_PSI
+static struct psi_group *cgroup_pressure_group(struct cgroup *cgrp)
+{
+	/* Only non-root cgroups allocate their own PSI state. */
+	return cgroup_parent(cgrp) ? &cgrp->psi : &psi_system;
+}
+
 static int cgroup_io_pressure_show(struct seq_file *seq, void *v)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
 
-	return psi_show(seq, psi, PSI_IO);
+	return psi_show(seq, cgroup_pressure_group(cgrp), PSI_IO);
 }
+
 static int cgroup_memory_pressure_show(struct seq_file *seq, void *v)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
 
-	return psi_show(seq, psi, PSI_MEM);
+	return psi_show(seq, cgroup_pressure_group(cgrp), PSI_MEM);
 }
+
 static int cgroup_cpu_pressure_show(struct seq_file *seq, void *v)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
-	struct psi_group *psi = cgroup_id(cgrp) == 1 ? &psi_system : &cgrp->psi;
 
-	return psi_show(seq, psi, PSI_CPU);
+	return psi_show(seq, cgroup_pressure_group(cgrp), PSI_CPU);
 }
 
 static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
@@ -3469,7 +3484,7 @@ static ssize_t cgroup_pressure_write(struct kernfs_open_file *of, char *buf,
 		return -EBUSY;
 	}
 
-	new = psi_trigger_create(&cgrp->psi, buf, nbytes, res);
+	new = psi_trigger_create(cgroup_pressure_group(cgrp), buf, nbytes, res);
 	if (IS_ERR(new)) {
 		cgroup_put(cgrp);
 		return PTR_ERR(new);

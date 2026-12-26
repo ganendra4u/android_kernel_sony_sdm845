@@ -32,6 +32,7 @@
  */
 
 #include <linux/page_counter.h>
+#include <linux/math64.h>
 #include <linux/memcontrol.h>
 #include <linux/cgroup.h>
 #include <linux/mm.h>
@@ -4360,6 +4361,7 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	}
 	spin_unlock(&memcg->event_list_lock);
 
+	page_counter_set_low(&memcg->memory, 0);
 	memcg_offline_kmem(memcg);
 	wb_memcg_offline(memcg);
 
@@ -4412,7 +4414,7 @@ static void mem_cgroup_css_reset(struct cgroup_subsys_state *css)
 	page_counter_limit(&memcg->memsw, PAGE_COUNTER_MAX);
 	page_counter_limit(&memcg->kmem, PAGE_COUNTER_MAX);
 	page_counter_limit(&memcg->tcpmem, PAGE_COUNTER_MAX);
-	memcg->low = 0;
+	page_counter_set_low(&memcg->memory, 0);
 	memcg->high = PAGE_COUNTER_MAX;
 	memcg->soft_limit = PAGE_COUNTER_MAX;
 	memcg_wb_domain_size_changed(memcg);
@@ -5113,7 +5115,7 @@ static u64 memory_current_read(struct cgroup_subsys_state *css,
 static int memory_low_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
-	unsigned long low = READ_ONCE(memcg->low);
+	unsigned long low = READ_ONCE(memcg->memory.low);
 
 	if (low == PAGE_COUNTER_MAX)
 		seq_puts(m, "max\n");
@@ -5135,7 +5137,7 @@ static ssize_t memory_low_write(struct kernfs_open_file *of,
 	if (err)
 		return err;
 
-	memcg->low = low;
+	page_counter_set_low(&memcg->memory, low);
 
 	return nbytes;
 }
@@ -5371,39 +5373,79 @@ struct cgroup_subsys memory_cgrp_subsys = {
 	.early_init = 0,
 };
 
+/*
+ * Distribute a parent's effective memory.low among its children. Count
+ * explicit claims first, then share any remainder by unprotected usage.
+ * Usage and protection can change independently during reclaim.
+ */
+static unsigned long recursive_low(struct mem_cgroup *parent,
+				   unsigned long usage, unsigned long low)
+{
+	unsigned long parent_usage = page_counter_read(&parent->memory);
+	unsigned long budget = min(READ_ONCE(parent->elow), parent_usage);
+	unsigned long claimed = min(usage, low);
+	unsigned long siblings;
+
+	if (!budget)
+		return 0;
+
+	siblings = atomic_long_read(&parent->memory.children_low_usage);
+	if (siblings > budget)
+		return div64_u64((u64)claimed * budget, siblings);
+
+	if (budget > siblings && usage > claimed) {
+		u64 excess = (u64)(budget - siblings) * (usage - claimed);
+
+		/* budget <= parent_usage guarantees a positive divisor. */
+		claimed += div64_u64(excess, parent_usage - siblings);
+	}
+	return claimed;
+}
+
 /**
  * mem_cgroup_low - check if memory consumption is below the normal range
  * @root: the highest ancestor to consider
  * @memcg: the memory cgroup to check
  *
- * Returns %true if memory consumption of @memcg, and that of all
- * configurable ancestors up to @root, is below the normal range.
+ * With memory_recursiveprot, the reclaim walk visits parents before
+ * children and caches each effective allowance for the next level.
+ * Otherwise keep the original check against every configured ancestor.
  */
 bool mem_cgroup_low(struct mem_cgroup *root, struct mem_cgroup *memcg)
 {
-	if (mem_cgroup_disabled())
+	if (mem_cgroup_disabled() || !memcg || memcg == root_mem_cgroup)
 		return false;
 
-	/*
-	 * The toplevel group doesn't have a configurable range, so
-	 * it's never low when looked at directly, and it is not
-	 * considered an ancestor when assessing the hierarchy.
-	 */
-
-	if (memcg == root_mem_cgroup)
+	/* memory.low is only configurable on the default hierarchy. */
+	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return false;
 
-	if (page_counter_read(&memcg->memory) >= memcg->low)
-		return false;
+	if (READ_ONCE(cgrp_dfl_root.flags) & CGRP_ROOT_MEMORY_RECURSIVE_PROT) {
+		struct mem_cgroup *parent = parent_mem_cgroup(memcg);
+		unsigned long usage, low;
 
-	while (memcg != root) {
-		memcg = parent_mem_cgroup(memcg);
-
-		if (memcg == root_mem_cgroup)
-			break;
-
-		if (page_counter_read(&memcg->memory) >= memcg->low)
+		if (!root)
+			root = root_mem_cgroup;
+		if (memcg == root || !parent)
 			return false;
+
+		usage = page_counter_read(&memcg->memory);
+		low = READ_ONCE(memcg->memory.low);
+		if (parent != root)
+			low = recursive_low(parent, usage, low);
+		WRITE_ONCE(memcg->elow, low);
+		return usage && usage <= low;
+	}
+
+	/* Legacy mounts require every configurable ancestor to be low. */
+	while (memcg && memcg != root_mem_cgroup) {
+		unsigned long low = READ_ONCE(memcg->memory.low);
+
+		if (page_counter_read(&memcg->memory) >= low)
+			return false;
+		if (memcg == root)
+			break;
+		memcg = parent_mem_cgroup(memcg);
 	}
 	return true;
 }
