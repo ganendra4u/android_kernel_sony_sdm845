@@ -18,6 +18,9 @@
  *
  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+ *
+ *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
+ *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
  */
 
 #include <linux/sched.h>
@@ -878,6 +881,75 @@ static void update_tg_load_avg(struct cfs_rq *cfs_rq, int force)
 }
 #endif /* CONFIG_SMP */
 
+#ifdef CONFIG_SCHED_BORE
+int __read_mostly sched_bore = 1;
+int __read_mostly sched_burst_smoothness_long = 1;
+int __read_mostly sched_burst_smoothness_short;
+int __read_mostly sched_burst_fork_atavistic = 2;
+int __read_mostly sched_burst_penalty_offset = 22;
+int __read_mostly sched_burst_penalty_scale = 1280;
+int __read_mostly sched_burst_cache_lifetime = 60000000;
+
+/* BORE 5.1.0: log2(burst time in ns) in fixed point, 8 fractional bits. */
+static u8 calc_burst_penalty(u64 burst_time)
+{
+	u32 msb = fls64(burst_time);
+	int shift = (int)msb - 9;
+	u8 fraction = shift >= 0 ? burst_time >> shift : burst_time << -shift;
+	u32 greed = (msb << 8) | fraction;
+	u32 tolerance = READ_ONCE(sched_burst_penalty_offset) << 8;
+	u32 penalty = greed - min(greed, tolerance);
+
+	penalty = penalty * READ_ONCE(sched_burst_penalty_scale) >> 16;
+	return min(39U << 2, penalty);
+}
+
+static void update_burst_score(struct sched_entity *se)
+{
+	struct task_struct *p = task_of(se);
+	int prio = p->static_prio - MAX_RT_PRIO;
+	unsigned long weight;
+
+	if (idle_policy(p->policy))
+		return;
+	se->burst_score = READ_ONCE(sched_bore) ? se->burst_penalty >> 2 : 0;
+	prio = min(39, prio + se->burst_score);
+	weight = scale_load(sched_prio_to_weight[prio]);
+	if (se->load.weight == weight)
+		return;
+
+	/* Called from update_curr() with rq locked. Avoid recursing through
+	 * reweight_entity() or moving the task on the WALT/CFS lists.
+	 */
+	if (se->on_rq) {
+		struct cfs_rq *cfs_rq = cfs_rq_of(se);
+
+		update_load_sub(&cfs_rq->load, se->load.weight);
+		update_load_add(&cfs_rq->load, weight);
+		if (!parent_entity(se)) {
+			update_load_sub(&rq_of(cfs_rq)->load, se->load.weight);
+			update_load_add(&rq_of(cfs_rq)->load, weight);
+		}
+	}
+	se->load.weight = weight;
+	se->load.inv_weight = sched_prio_to_wmult[prio];
+}
+
+static void restart_burst(struct sched_entity *se)
+{
+	int delta = se->curr_burst_penalty - se->prev_burst_penalty;
+
+	if (delta >= 0)
+		se->prev_burst_penalty += delta >> READ_ONCE(sched_burst_smoothness_long);
+	else
+		se->prev_burst_penalty -= -delta >> READ_ONCE(sched_burst_smoothness_short);
+	se->burst_penalty = se->prev_burst_penalty;
+	se->curr_burst_penalty = 0;
+	se->burst_time = 0;
+	update_burst_score(se);
+}
+#endif
+
 /*
  * Update the current task's runtime statistics.
  */
@@ -902,7 +974,17 @@ static void update_curr(struct cfs_rq *cfs_rq)
 	curr->sum_exec_runtime += delta_exec;
 	schedstat_add(cfs_rq->exec_clock, delta_exec);
 
+#ifdef CONFIG_SCHED_BORE
+	if (entity_is_task(curr)) {
+		curr->burst_time += delta_exec;
+		curr->curr_burst_penalty = calc_burst_penalty(curr->burst_time);
+		curr->burst_penalty = max(curr->prev_burst_penalty, curr->curr_burst_penalty);
+		update_burst_score(curr);
+	}
+	curr->vruntime += max(1ULL, calc_delta_fair(delta_exec, curr));
+#else // !CONFIG_SCHED_BORE
 	curr->vruntime += calc_delta_fair(delta_exec, curr);
+#endif // CONFIG_SCHED_BORE
 	update_min_vruntime(cfs_rq);
 
 	if (entity_is_task(curr)) {
@@ -5006,6 +5088,11 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int task_new = flags & ENQUEUE_WAKEUP_NEW;
 #endif
 
+#ifdef CONFIG_SCHED_BORE
+	/* sched_post_fork() collected the child's penalty after task_fork_fair(). */
+	if (flags & ENQUEUE_WAKEUP_NEW)
+		update_burst_score(se);
+#endif
 #ifdef CONFIG_SCHED_WALT
 	p->misfit = !task_fits_max(p, rq->cpu);
 #endif
@@ -5103,6 +5190,15 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	struct cfs_rq *cfs_rq;
 	struct sched_entity *se = &p->se;
 	int task_sleep = flags & DEQUEUE_SLEEP;
+
+#ifdef CONFIG_SCHED_BORE
+	if (task_sleep) {
+		cfs_rq = cfs_rq_of(se);
+		if (cfs_rq->curr == se)
+			update_curr(cfs_rq);
+		restart_burst(se);
+	}
+#endif // CONFIG_SCHED_BORE
 
 	for_each_sched_entity(se) {
 		cfs_rq = cfs_rq_of(se);
@@ -7608,7 +7704,7 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu, int sync
 #ifdef CONFIG_CGROUP_SCHEDTUNE
 	boosted = schedtune_task_boost(p) > 0;
 	prefer_idle = schedtune_prefer_idle(p) > 0;
-#elif  CONFIG_UCLAMP_TASK
+#elif defined(CONFIG_UCLAMP_TASK)
 	boosted = uclamp_boosted(p);
 	prefer_idle = uclamp_latency_sensitive(p);
 #else
@@ -8204,6 +8300,11 @@ static void yield_task_fair(struct rq *rq)
 	struct cfs_rq *cfs_rq = task_cfs_rq(curr);
 	struct sched_entity *se = &curr->se;
 
+#ifdef CONFIG_SCHED_BORE
+	update_rq_clock(rq);
+	update_curr(cfs_rq);
+	restart_burst(se);
+#endif
 	/*
 	 * Are we the only task in the tree?
 	 */
@@ -8212,7 +8313,9 @@ static void yield_task_fair(struct rq *rq)
 
 	clear_buddies(cfs_rq, se);
 
-	if (curr->policy != SCHED_BATCH) {
+	if (IS_ENABLED(CONFIG_SCHED_BORE)) {
+		rq_clock_skip_update(rq, true);
+	} else if (curr->policy != SCHED_BATCH) {
 		update_rq_clock(rq);
 		/*
 		 * Update run-time statistics of the 'current'.
@@ -11426,6 +11529,9 @@ static void task_fork_fair(struct task_struct *p)
 		update_curr(cfs_rq);
 		se->vruntime = curr->vruntime;
 	}
+#ifdef CONFIG_SCHED_BORE
+	update_burst_score(se);
+#endif // CONFIG_SCHED_BORE
 	place_entity(cfs_rq, se, 1);
 
 	if (sysctl_sched_child_runs_first && curr && entity_before(curr, se)) {

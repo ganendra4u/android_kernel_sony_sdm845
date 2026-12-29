@@ -1011,11 +1011,12 @@ static int create_extcon_class(void)
 			return PTR_ERR(extcon_class);
 		extcon_class->dev_groups = extcon_groups;
 
-#if defined(CONFIG_ANDROID)
+#if defined(CONFIG_ANDROID) && !IS_ENABLED(CONFIG_SWITCH)
+		/* The switch driver owns /sys/class/switch when enabled. */
 		switch_class = class_compat_register("switch");
 		if (WARN(!switch_class, "cannot allocate"))
 			return -ENOMEM;
-#endif /* CONFIG_ANDROID */
+#endif
 	}
 
 	return 0;
@@ -1409,7 +1410,8 @@ module_init(extcon_class_init);
 static void __exit extcon_class_exit(void)
 {
 #if defined(CONFIG_ANDROID)
-	class_compat_unregister(switch_class);
+	if (switch_class)
+		class_compat_unregister(switch_class);
 #endif
 	class_destroy(extcon_class);
 }

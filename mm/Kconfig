@@ -779,3 +779,24 @@ config SPECULATIVE_PAGE_FAULT
 	 detected or because underlying PMD or PTE tables are not yet
 	 allocating, it is failing its processing and a classic page fault
 	 is then tried.
+
+config LRU_GEN
+	bool "Multi-Gen LRU"
+	depends on MMU && ARM64
+	help
+	  Reclaim cold pages using generations of anonymous and file pages.
+	  See Documentation/vm/multigen_lru.rst for details.
+
+config LRU_GEN_ENABLED
+	bool "Enable multi-gen LRU by default"
+	depends on LRU_GEN
+	help
+	  Enable multi-gen LRU at boot. It can also be toggled via
+	  /sys/kernel/mm/lru_gen/enabled.
+
+config LRU_GEN_STATS
+	bool "Full stats for debugging"
+	depends on LRU_GEN
+	help
+	  Keep historical statistics for evicted generations. This increases
+	  memory usage per memory cgroup and per node.

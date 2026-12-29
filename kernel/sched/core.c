@@ -3062,6 +3062,152 @@ void __dl_clear_params(struct task_struct *p)
 	dl_se->dl_yielded = 0;
 }
 
+#ifdef CONFIG_SCHED_BORE
+extern int sched_burst_fork_atavistic;
+extern int sched_burst_cache_lifetime;
+
+static void __init sched_init_bore(void)
+{
+	init_task.se.burst_time = 0;
+	init_task.se.prev_burst_penalty = 0;
+	init_task.se.curr_burst_penalty = 0;
+	init_task.se.burst_penalty = 0;
+	init_task.se.burst_score = 0;
+	init_task.se.child_burst_last_cached = 0;
+}
+
+static inline void sched_fork_bore(struct task_struct *p)
+{
+	p->se.burst_time = 0;
+	p->se.curr_burst_penalty = 0;
+	p->se.burst_penalty = p->se.prev_burst_penalty;
+	p->se.burst_score = 0;
+	p->se.child_burst_last_cached = 0;
+	p->se.child_burst = 0;
+	p->se.child_burst_cnt = 0;
+}
+
+static inline bool task_is_inheritable(struct task_struct *p)
+{
+	return READ_ONCE(p->sched_class) == &fair_sched_class;
+}
+
+static inline bool child_burst_cache_expired(struct task_struct *p, u64 now)
+{
+	u64 last = READ_ONCE(p->se.child_burst_last_cached);
+
+	return !last || (s64)(now - last) > READ_ONCE(sched_burst_cache_lifetime);
+}
+
+static void __update_child_burst_cache(struct task_struct *p, u32 cnt,
+				       u32 sum, u64 now)
+{
+	u8 avg = cnt ? sum / cnt : 0;
+
+	/* Concurrent forks may refresh the same advisory cache. */
+	WRITE_ONCE(p->se.child_burst, max(avg, READ_ONCE(p->se.burst_penalty)));
+	WRITE_ONCE(p->se.child_burst_cnt, cnt);
+	WRITE_ONCE(p->se.child_burst_last_cached, now);
+}
+
+static inline void update_child_burst_direct(struct task_struct *p, u64 now)
+{
+	struct task_struct *child;
+	u32 cnt = 0;
+	u32 sum = 0;
+
+	list_for_each_entry(child, &p->children, sibling) {
+		if (!task_is_inheritable(child))
+			continue;
+		cnt++;
+		sum += READ_ONCE(child->se.burst_penalty);
+	}
+
+	__update_child_burst_cache(p, cnt, sum, now);
+}
+
+static inline u8 __inherit_burst_direct(struct task_struct *p, u64 now)
+{
+	struct task_struct *parent = p->real_parent;
+
+	if (child_burst_cache_expired(parent, now))
+		update_child_burst_direct(parent, now);
+
+	return READ_ONCE(parent->se.child_burst);
+}
+
+static void update_child_burst_topological(struct task_struct *p, u64 now,
+					   u32 depth, u32 *acnt, u32 *asum)
+{
+	struct task_struct *child, *dec;
+	u32 cnt = 0;
+	u32 sum = 0;
+
+	list_for_each_entry(child, &p->children, sibling) {
+		dec = child;
+		while (list_is_singular(&dec->children))
+			dec = list_first_entry(&dec->children, struct task_struct, sibling);
+
+		if (list_empty(&dec->children) || !depth) {
+			if (!task_is_inheritable(dec))
+				continue;
+			cnt++;
+			sum += READ_ONCE(dec->se.burst_penalty);
+			continue;
+		}
+		if (!child_burst_cache_expired(dec, now)) {
+			u32 nr = READ_ONCE(dec->se.child_burst_cnt);
+
+			cnt += nr;
+			sum += READ_ONCE(dec->se.child_burst) * nr;
+			continue;
+		}
+		update_child_burst_topological(dec, now, depth - 1, &cnt, &sum);
+	}
+
+	__update_child_burst_cache(p, cnt, sum, now);
+	*acnt += cnt;
+	*asum += sum;
+}
+
+static inline u8 __inherit_burst_topological(struct task_struct *p, u64 now, u32 depth)
+{
+	struct task_struct *anc = p->real_parent;
+	u32 cnt = 0, sum = 0;
+
+	while (anc->real_parent != anc && list_is_singular(&anc->children))
+		anc = anc->real_parent;
+
+	if (child_burst_cache_expired(anc, now))
+		update_child_burst_topological(
+			anc, now, depth - 1, &cnt, &sum);
+
+	return READ_ONCE(anc->se.child_burst);
+}
+
+static inline void inherit_burst(struct task_struct *p)
+{
+	u8 burst_cache;
+	u32 depth = READ_ONCE(sched_burst_fork_atavistic);
+	u64 now = ktime_get_ns();
+
+	read_lock(&tasklist_lock);
+	burst_cache = depth ?
+		__inherit_burst_topological(p, now, depth) :
+		__inherit_burst_direct(p, now);
+	read_unlock(&tasklist_lock);
+
+	p->se.prev_burst_penalty = max(p->se.prev_burst_penalty, burst_cache);
+}
+
+static void sched_post_fork_bore(struct task_struct *p)
+{
+	if (p->sched_class == &fair_sched_class)
+		inherit_burst(p);
+	p->se.burst_penalty = p->se.prev_burst_penalty;
+}
+#endif // CONFIG_SCHED_BORE
+
 /*
  * Perform scheduler related setup for a newly forked process p.
  * p is forked by current.
@@ -3078,6 +3224,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.prev_sum_exec_runtime	= 0;
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
+#ifdef CONFIG_SCHED_BORE
+	sched_fork_bore(p);
+#endif
 	p->last_sleep_ts		= 0;
 	p->last_cpu_selected_ts		= 0;
 
@@ -3336,6 +3485,9 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 void sched_post_fork(struct task_struct *p)
 {
 	uclamp_post_fork(p);
+#ifdef CONFIG_SCHED_BORE
+	sched_post_fork_bore(p);
+#endif
 }
 
 unsigned long to_ratio(u64 period, u64 runtime)
@@ -3769,8 +3921,10 @@ context_switch(struct rq *rq, struct task_struct *prev,
 		next->active_mm = oldmm;
 		atomic_inc(&oldmm->mm_count);
 		enter_lazy_tlb(oldmm, next);
-	} else
+	} else {
 		switch_mm_irqs_off(oldmm, mm, next);
+		lru_gen_use_mm(mm);
+	}
 
 	if (!prev->mm) {
 		prev->active_mm = NULL;
@@ -9031,6 +9185,10 @@ void __init sched_init(void)
 	int i, j;
 	unsigned long alloc_size = 0, ptr;
 
+#ifdef CONFIG_SCHED_BORE
+	sched_init_bore();
+	pr_info("BORE 5.1.0 by Masahito Suzuki\n");
+#endif
 	for (i = 0; i < WAIT_TABLE_SIZE; i++)
 		init_waitqueue_head(bit_wait_table + i);
 

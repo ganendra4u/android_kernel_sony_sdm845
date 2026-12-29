@@ -1618,6 +1618,16 @@ struct sched_entity {
 	u64			sum_exec_runtime;
 	u64			vruntime;
 	u64			prev_sum_exec_runtime;
+#ifdef CONFIG_SCHED_BORE
+	u64			burst_time;
+	u64			child_burst_last_cached;
+	u32			child_burst_cnt;
+	u8			prev_burst_penalty;
+	u8			curr_burst_penalty;
+	u8			burst_penalty;
+	u8			burst_score;
+	u8			child_burst;
+#endif
 
 	u64			nr_migrations;
 
@@ -1926,6 +1936,10 @@ struct task_struct {
 #ifndef CONFIG_SLOB
 	unsigned memcg_kmem_skip_account:1;
 #endif
+#endif
+#ifdef CONFIG_LRU_GEN
+	/* whether the LRU algorithm may apply to this access */
+	unsigned			in_lru_fault:1;
 #endif
 #ifdef CONFIG_COMPAT_BRK
 	unsigned brk_randomized:1;
@@ -2319,6 +2333,10 @@ struct task_struct {
 	int pagefault_disabled;
 #ifdef CONFIG_MMU
 	struct task_struct *oom_reaper_list;
+#endif
+#ifdef CONFIG_ANDROID_SIMPLE_LMK
+	/* Private to the Simple LMK worker while holding rcu_read_lock(). */
+	struct task_struct *simple_lmk_next;
 #endif
 #ifdef CONFIG_VMAP_STACK
 	struct vm_struct *stack_vm_area;

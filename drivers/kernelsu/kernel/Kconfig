@@ -1,0 +1,103 @@
+menu "KernelSU"
+
+config KSU
+	  bool "BakaSU root management"
+	  depends on ARM64 && SECURITY_SELINUX && KALLSYMS_ALL
+	  default n
+	  help
+		Enable kernel-level root privileges on Android System.
+
+config KSU_DEBUG
+	  bool "KernelSU debug mode"
+	  depends on KSU
+	  default n
+	  help
+		Enable KernelSU debug mode.
+
+config KSU_FULL_NAME_FORMAT
+      string "KernelSU full name format"
+      depends on KSU
+      default "%TAG_NAME%-%COMMIT_SHA%"
+      help
+        Change the build time full name format.
+        It is displayed in KernelSU manager under "Version".
+        There are some placeholders:
+        %TAG_NAME%    = latest tag name of this branch
+        %COMMIT_SHA%  = short SHA of Git HEAD
+        %REPO_NAME%   = project name
+        %BRANCH_NAME% = current Git branch name
+        %KSU_VERSION% = KSU version code
+
+config KSU_DISABLE_MANAGER
+	bool "Disable KernelSU manager integration"
+	depends on KSU
+	default n
+	help
+	  Disable manager APK detection and manager-specific handling.
+	  Root will be used in place of manager-only functionality.
+
+config KSU_DISABLE_POLICY
+	bool "Disable KernelSU policy profiles"
+	depends on KSU
+	default n
+	help
+	  Disable per-app root/non-root profile customization.
+	  Escalation will always use the default full root profile, and
+	  non-root handling will follow the global umount policy only.
+
+config KSU_MULTI_MANAGER_SUPPORT
+	bool "Multi KernelSU manager support"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default y
+	help
+		Enable multi KernelSU manager support
+
+config KSU_MANUAL_HOOK
+	def_bool KSU
+
+menu "KernelSU - Manual Hook Auto hook"
+    depends on KSU_MANUAL_HOOK
+
+comment "------------------------WARNING-------------------------------"
+comment "BakaSU will check EVERY hooks in kernel compile process"
+comment "If anything mismatch with document, Kernel compile maybe FAILED!"
+comment "See document if you face any compile failed due to hook check"
+comment "Document: https://bakasu.org/guide/manual-integrate.html"
+comment "--------------------------------------------------------------"
+
+config KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
+	bool "Automatically hook setuid by lsm"
+	depends on KSU_MANUAL_HOOK
+	default y
+	help
+	  THIS OPTION CAN NOT BE USED IN KERNEL_VERSION >= 6.8 DUE TO LSM CHANGES
+	  YOU MUST MANUALLY HOOK SETRESUID
+
+	  If you turn off this option, edit kernel/sys.c.
+	  In __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+	  add a call to ksu_handle_setresuid there.
+
+config KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
+    bool "Automatically hook ksu init rc by lsm"
+	depends on KSU_MANUAL_HOOK
+	default y
+	help
+	  THIS OPTION CAN NOT BE USED IN KERNEL_VERSION >= 6.8 DUE TO LSM CHANGES
+	  YOU MUST MANUALLY HOOK SYS_READ
+
+	  If you turn off this option, edit fs/read_write.c.
+	  in SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
+	  add a call to ksu_handle_sys_read there.
+
+config KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
+    bool "Automatically hook input hook by input_handler"
+       depends on KSU_MANUAL_HOOK
+       default y
+       help
+         If you turn off this option, edit drivers/input/input.c.
+         in void input_event(struct input_dev *dev, unsigned int type, unsigned int code, int value)
+         add a call to ksu_handle_input_handle_event there.
+
+endmenu
+
+endmenu

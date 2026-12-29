@@ -1104,6 +1104,14 @@ config NET_NS
 
 endif # NAMESPACES
 
+config SCHED_BORE
+	bool "Burst-Oriented Response Enhancer"
+	help
+	  Track CPU bursts in the fair scheduler and reduce the weight of
+	  long-running tasks to improve responsiveness under contention.
+	  This changes scheduling fairness. Disable at run time by writing
+	  0 to /proc/sys/kernel/sched_bore.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS

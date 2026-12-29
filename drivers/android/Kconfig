@@ -54,6 +54,32 @@ config ANDROID_BINDER_IPC_SELFTEST
 	  exhaustively with combinations of various buffer sizes and
 	  alignments.
 
+config ANDROID_SIMPLE_LMK
+	bool "Simple Android Low Memory Killer"
+	depends on MMU && SYSFS && !ANDROID_LOW_MEMORY_KILLER
+	help
+	  Reclaim memory from background processes according to Android's
+	  oom_score_adj when global reclaim stalls. A nonzero list written
+	  to lowmemorykiller.minfree arms the driver; all zeros disarm it.
+	  Leave disabled on ROMs using a separate userspace kill policy.
+
+if ANDROID_SIMPLE_LMK
+
+config ANDROID_SIMPLE_LMK_MINFREE
+	int "Minimum MiB of memory to free per reclaim"
+	range 8 512
+	default 128
+
+config ANDROID_SIMPLE_LMK_TIMEOUT_MSEC
+	int "Reclaim timeout in milliseconds"
+	range 50 1000
+	default 200
+	help
+	  Maximum wait for selected processes to release their address spaces
+	  before handling the next critical pressure notification.
+
+endif # ANDROID_SIMPLE_LMK
+
 endif # if ANDROID
 
 endmenu

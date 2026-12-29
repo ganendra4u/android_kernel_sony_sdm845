@@ -34,6 +34,7 @@
 #include <linux/slab.h>
 #include <linux/ratelimit.h>
 #include <linux/oom.h>
+#include <linux/simple_lmk.h>
 #include <linux/notifier.h>
 #include <linux/topology.h>
 #include <linux/sysctl.h>
@@ -3181,6 +3182,16 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,
 	*did_some_progress = 0;
 
 	/*
+	 * Let an in-flight Simple LMK round release memory before we pick
+	 * another victim. Never wait with oom_lock held. The normal high
+	 * watermark check below will decide if global OOM is still needed.
+	 */
+	if (order <= PAGE_ALLOC_COSTLY_ORDER &&
+	    ac->high_zoneidx >= ZONE_NORMAL && (gfp_mask & __GFP_FS) &&
+	    !(gfp_mask & __GFP_THISNODE))
+		simple_lmk_wait_for_reclaim();
+
+	/*
 	 * Acquire the oom lock.  If that fails, somebody else is
 	 * making progress for us.
 	 */
@@ -3452,7 +3463,9 @@ static int
 __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 					const struct alloc_context *ac)
 {
-	struct reclaim_state reclaim_state;
+	struct reclaim_state reclaim_state = {
+		.reclaimed_slab = 0,
+	};
 	int progress;
 	unsigned long pflags;
 
@@ -3463,7 +3476,6 @@ __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 	psi_memstall_enter(&pflags);
 	current->flags |= PF_MEMALLOC;
 	lockdep_set_current_reclaim_state(gfp_mask);
-	reclaim_state.reclaimed_slab = 0;
 	current->reclaim_state = &reclaim_state;
 
 	progress = try_to_free_pages(ac->zonelist, order, gfp_mask,

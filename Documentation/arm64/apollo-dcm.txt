@@ -1,0 +1,111 @@
+Xperia XZ2 Compact (Apollo DCM), Linux 4.9.337
+==============================================
+
+Build from the source root on Linux with Clang, LLD and the LLVM tools
+from the same release. The tested toolchain is LLVM 23.1.8 (apt.llvm.org,
+Ubuntu 24.04). The build also expects aarch64-linux-gnu binutils, make,
+bc, flex, bison, gzip, flock, libssl development headers and a host C
+toolchain.
+
+Full build
+----------
+
+Run this command from the kernel source root:
+
+  ./build.sh
+
+Each run recreates out/apollo-dcm from scratch and applies
+tama_apollo_dcm_defconfig. Copy any results you want to keep elsewhere
+before rebuilding. Other output directories and the toolchain are kept.
+The script prepares the headers, builds the kernel and device trees, and
+generates a SHA256 checksum. All drivers selected by this defconfig are
+built in. CPU selection for fair tasks uses the Sony/Qualcomm scheduler
+with WALT, core control and utilization clamping. BORE adjusts task weights.
+
+The script uses out/llvm23/usr or /usr/lib/llvm-23/bin. Set LLVM_ROOT to
+an alternate unpacked usr directory. The default parallelism is nproc;
+set JOBS to override it. Android's OUT variable is ignored.
+
+The payload is out/apollo-dcm/arch/arm64/boot/Image.gz-dtb. It contains the
+gzip-compressed Image followed by the Sony Apollo DCM device trees in
+SDM845 v1, v2 and v2.1 order. The separate overlays are in boot/dts/somc/.
+An Android boot image also requires the target ROM's boot metadata and
+ramdisk. Keep a known-good boot image available for device testing.
+
+Sources and local changes
+-------------------------
+
+* The Qualcomm Wi-Fi HIF and HTT drivers now return QDF_STATUS values
+  on null handle and allocation errors, fixing Clang 23 enum diagnostics.
+  The handle check precedes the transmit credit reservation.
+
+* With CONFIG_SWITCH enabled the switch driver already creates the
+  Android switch class. Skip extcon's duplicate compatibility class so
+  that both drivers can initialize without a sysfs name collision.
+
+* On ARM64 shutdown the CPU stop handler now clears the online bit
+  checked by smp_send_stop() as well as the scheduler's active bit.
+  This fixes the secondary CPU timeout observed on virtual power-off.
+
+* TCP ROCCET v2.1.1:
+  https://github.com/nekoshirro/platform_kernel_xiaomi_marble/commit/44acbf22ffe12945720f97feb349e7ec4b1b3c44
+  The earlier driver was absent, so the port uses the full file at this
+  revision with 4.9 time headers, typed comparisons and an initialization
+  flag in the per-socket private state. The default is roccet_v2.1. CUBIC
+  remains available. The default contention policy can affect other flows.
+
+* BORE 5.1.0r2 (Masahito Suzuki):
+  https://github.com/firelzrd/bore-scheduler/blob/main/patches/legacy/linux-4.19-bore/0001-linux4.19.y-bore5.1.0r2.patch
+  https://github.com/xMikkkaa/chimera_kernel_beryllium/commit/d20a97f8101330dff82c375e8626b37b1fdc00ee
+  Integrated with this tree's CFS, WALT and existing sched_post_fork().
+  Task weight changes update the runqueue load without reinserting tasks.
+
+* Simple LMK (Sultan Alsawaf), linux-4.9:
+  https://github.com/kerneltoast/simple_lmk/tree/71e9b8150be014d87a87277018487cc7547dc506
+  The original requires MEMCG and PSI off. Apollo keeps both and the
+  native OOM fallback. It listens for 100% global vmpressure during
+  non-costly global direct reclaim, checks available memory and leaves
+  local cgroup pressure to the memcg controller. The old Android LMK
+  driver remains disabled. Only positive oom_score_adj tasks qualify,
+  with higher scores first, then larger RSS. The target is 128 MiB per
+  round and the exit wait is bounded at 200 ms. Before invoking global
+  OOM, normal allocations give an in-flight round up to 200 ms to finish
+  and recheck the high watermark. Selection uses oom_lock, but both
+  waits happen outside that lock. The worker does not change victims'
+  scheduling classes, CPU masks or TIF_MEMDIE flags.
+
+  Android lmkd selects the in-kernel interface by checking write access
+  to /sys/module/lowmemorykiller/parameters/minfree. A nonzero target
+  list arms the worker; all zeros disarm it. The adj list is accepted for
+  compatibility. Confirm this handshake on the target ROM; do not force
+  the worker on alongside a userspace kill policy. To use userspace lmkd
+  exclusively, disable CONFIG_ANDROID_SIMPLE_LMK and rebuild the kernel.
+
+* Multi-gen LRU (Yu Zhao), 4.9 backport and follow-ups:
+  https://github.com/xMikkkaa/chimera_kernel_beryllium/compare/13fd7544139a16923f48383722a9b3482e022b7b...20f67e0fdf0ea448338160eba19880ecd0a53895
+  Fixes: e2fd7a8629ed, 57793d11bbf7, e036e2871513, 09f732fc407f.
+  Uses 4.9 page tables, reclaim state, per-zone memcg counters and the
+  existing memory.low handling. Hardware access-flag support is checked
+  via TCR_EL1. The original reclaim path remains available.
+
+* BakaSU v1.0.0, version code 35341:
+  https://github.com/Baka-SU/BakaSU/tree/5a0e8dd6cbfe62690d8060a3c3e98d35fe686eac
+  https://bakasu.org/guide/manual-integrate.html
+  Built in with manual hooks, manager signature checks and debug mode off.
+  This ARM64 port omits SUSFS, SELinux hiding, per-app mount hiding and
+  removal of ext4 sysfs entries. The manager APK is distributed separately.
+
+Runtime checks on a test system
+-------------------------------
+
+  uname -a
+  cat /proc/sys/kernel/sched_bore
+  cat /sys/module/lowmemorykiller/parameters/active
+  cat /sys/kernel/mm/lru_gen/enabled
+  cat /proc/sys/net/ipv4/tcp_available_congestion_control
+  cat /proc/sys/net/ipv4/tcp_congestion_control
+
+Expect sched_bore=1 and bit 0 set in lru_gen/enabled.
+Simple LMK reports N until armed by lmkd, then Y. Android userspace
+can override the TCP default. Confirm manager detection and permission
+prompts on the target ROM before relying on root management.

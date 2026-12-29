@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <asm/uaccess.h>
 #include <linux/fs.h>
+#include <linux/ksu.h>
 #include <linux/personality.h>
 #include <linux/pagemap.h>
 #include <linux/syscalls.h>
@@ -373,6 +374,9 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
 		return -EINVAL;
 
+#ifdef CONFIG_KSU_MANUAL_HOOK
+	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+#endif
 	override_cred = prepare_creds();
 	if (!override_cred)
 		return -ENOMEM;

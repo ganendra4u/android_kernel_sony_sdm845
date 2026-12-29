@@ -855,6 +855,8 @@ static void ipi_cpu_stop(unsigned int cpu, struct pt_regs *regs)
 
 	flush_cache_all();
 	local_irq_disable();
+	/* smp_send_stop() waits for the online mask, not the active mask. */
+	set_cpu_online(cpu, false);
 
 	while (1)
 		cpu_relax();

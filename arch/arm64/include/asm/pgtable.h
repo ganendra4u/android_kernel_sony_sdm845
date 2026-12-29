@@ -751,6 +751,15 @@ extern pgd_t tramp_pg_dir[PTRS_PER_PGD];
 
 extern int kern_addr_valid(unsigned long addr);
 
+#include <asm/sysreg.h>
+
+/* __cpu_setup() enables hardware access flag updates per CPU. */
+#define arch_has_hw_pte_young	arch_has_hw_pte_young
+static inline bool arch_has_hw_pte_young(void)
+{
+	return IS_ENABLED(CONFIG_ARM64_HW_AFDBM) && (read_sysreg(tcr_el1) & TCR_HA);
+}
+
 #include <asm-generic/pgtable.h>
 
 void pgd_cache_init(void);

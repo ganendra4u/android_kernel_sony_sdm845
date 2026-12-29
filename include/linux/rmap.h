@@ -205,6 +205,16 @@ int page_referenced(struct page *, int is_locked,
 int try_to_unmap(struct page *, enum ttu_flags flags,
 			struct vm_area_struct *vma);
 
+/* A locked PTE and its mapping for multi-gen LRU look-around. */
+struct page_vma_mapped_walk {
+	struct page *page;
+	struct vm_area_struct *vma;
+	unsigned long address;
+	pmd_t *pmd;
+	pte_t *pte;
+	spinlock_t *ptl;
+};
+
 /*
  * Used by uprobes to replace a userspace page safely
  */
